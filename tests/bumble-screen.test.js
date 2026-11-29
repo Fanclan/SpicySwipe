@@ -83,6 +83,37 @@ test('Bumble wheel accepts the initial native summary without requiring or chang
  assert.equal(s.kind,'profile');assert.equal(s.name,'Queued');assert.ok(s.identity);assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);
  assert.ok(wheelPointWithin(s.bumbleWheelPoint,{x:16,y:176,width:688,height:923}));
 });
+test('Bumble wheel traverses the native About section without borrowing the queued profile or voting',()=>{
+ const xml=wheelFixture('bumble-people-wheel-about.xml'),s=read(xml);
+ assert.equal(s.kind,'profile');assert.equal(s.actionStrategy,'footer');
+ assert.equal(s.identity,null);assert.equal(s.profileDiscriminator,null);
+ assert.equal(s.name,'Sample');assert.ok(Object.values(s.controls).every(v=>!v));
+ assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);
+ assert.deepEqual(s.bumbleWheelPoint,{x:360,y:603},'passive gap above About, away from main-photo actions');
+ const renamed=read(xml.replaceAll('Example detail','Other synthetic details').replaceAll('Queued','Another queued'));
+ assert.equal(renamed.bumbleWheelKey,s.bumbleWheelKey);assert.deepEqual(renamed.bumbleWheelPoint,s.bumbleWheelPoint);
+ for(const bad of [
+  xml.replaceAll('encountersGridItem_aboutContainer','unknown_body'),
+  wheelEdit(xml,'encountersGridItem_aboutContainer',tag=>tag.replace('clickable="false"','clickable="true"')),
+  wheelEdit(xml,'encountersGridItem_aboutContainer',tag=>tag.replace('scrollable="false"','scrollable="true"')),
+  xml.replace(/<node\b[^>]*bounds="\[40,619\]\[680,1088\]"[^>]*>/,tag=>tag.replace('android.view.View','android.widget.EditText')),
+  xml.replace('[72,635][219,680]','[0,600][720,680]'),
+ ]){assert.notEqual(bad,xml);const rejected=read(bad);assert.ok(!rejected.bumbleWheelKey);assert.ok(!rejected.bumbleWheelPoint);}
+});
+test('Bumble wheel accepts vertically clipped passive spacers but rejects visible overflow or input',()=>{
+ // Use an already-known row type to isolate the spacer regression from About
+ // recognition. Its native child continues below the RecyclerView viewport.
+ const xml=wheelFixture('bumble-people-wheel-about.xml').replaceAll('encountersGridItem_aboutContainer','encountersGridProfile_questionRoot');
+ const s=read(xml);assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);assert.deepEqual(s.bumbleWheelPoint,{x:360,y:603});
+ for(const bad of [
+  xml.replace('[40,1088][680,1120]','[40,1080][680,1120]'),
+  xml.replace('[40,1088][680,1120]','[0,1088][720,1120]'),
+  xml.replace('[40,1088][680,1120]','[0,1120][720,1152]'),
+  xml.replace('[40,1088][680,1120]','[0,0][0,0]'),
+  xml.replace(/<node\b[^>]*bounds="\[40,1088\]\[680,1120\]"[^>]*>/,tag=>tag.replace('content-desc=""','content-desc="Unknown action"')),
+  xml.replace(/<node\b[^>]*bounds="\[40,1088\]\[680,1120\]"[^>]*>/,tag=>tag.replace('clickable="false"','clickable="true"')),
+ ]){assert.notEqual(bad,xml);const blocked=read(bad);assert.ok(!blocked.bumbleWheelKey);assert.ok(!blocked.bumbleWheelPoint);}
+});
 test('Bumble exact fullscreen photo viewer exposes only a nonvoting recovery marker',()=>{
  const s=read(photoViewer);
  assert.equal(s.kind,'blocked');assert.match(s.bumblePhotoViewerKey,/^[a-f0-9]{64}$/);

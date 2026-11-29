@@ -104,7 +104,7 @@ function peopleWheel(nodes,context,h){
      ['editable','password','checkable','checked','long-clickable','context-clickable'].some(k=>n.a[k]==='true'))return null;
  }
  const rows=children(list),known=new Set(['encountersGridItem_summaryContainer','encountersGridItem_photoContainer',
-  'encountersGridProfile_questionRoot','encountersGridItem_votingContainer'].map(id));
+  'encountersGridProfile_questionRoot','encountersGridItem_aboutContainer','encountersGridItem_votingContainer'].map(id));
  if(!rows.length)return null;
  const gaps=[],protectedBoxes=[];let edge=viewport.y;
  for(const row of rows){
@@ -120,7 +120,13 @@ function peopleWheel(nodes,context,h){
    return end>top&&(child.x<box.x||right(child)>right(box)||top<Math.max(box.y,viewport.y)||end>edge);
   }))return null;
   if(!resource){
-   if(parts.some(n=>label(n)||n.a.clickable==='true'||n.a.scrollable==='true'||!['androidx.compose.ui.platform.ComposeView',view].includes(n.a.class)||!contains(box,b(n))))return null;
+   // Compose can report a clipped spacer host with children extending below
+   // the viewport. Require each passive child's visible part inside the row.
+   if(parts.some(n=>{
+    const child=b(n),top=child&&Math.max(child.y,viewport.y),end=child&&Math.min(bottom(child),bottom(viewport));
+    return label(n)||n.a.clickable==='true'||n.a.scrollable==='true'||!['androidx.compose.ui.platform.ComposeView',view].includes(n.a.class)||
+     !child||end<=top||!contains(box,{...child,y:top,height:end-top});
+   }))return null;
    if(box.height>=16&&fullyVisible(row))gaps.push({x:Math.round(box.x+box.width/2),y:Math.round(box.y+box.height/2)});
   }else if(!known.has(resource))return null;
   if(resource===id('encountersGridItem_votingContainer'))protectedBoxes.push(box);
