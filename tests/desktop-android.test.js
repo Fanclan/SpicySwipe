@@ -639,3 +639,28 @@ test('wheelDiscover dispatches one bounded generic mouse scroll to the foregroun
  for(const direction of ['up','down','',null,1])await assert.rejects(f.android.wheelDiscover(point,()=>true,direction),/direction/i);
  assert.equal(commands().length,2);
 });
+
+test('Bumble viewer Back requires exact resumed and focused base activity before its durable reservation',async t=>{
+ const viewer='com.bumble.app/.ui.profile2.fullscreen.PhotoBrowserActivity',main='com.bumble.app/.AppMainActivity';
+ for(const mode of ['viewer','main','dialog','resumed-other','ambiguous','cancel','reserve-cancel','storage','lost']){
+  const f=fixture(t);await f.android.select('emulator-5554');let reserved=0,valid=true;
+  f.setHandler(args=>{
+   if(args.includes('activities'))return 'mResumedActivity: ActivityRecord{abcdef u0 '+(mode==='resumed-other'?main:viewer)+' t59}\n'+
+    (mode==='ambiguous'?'topResumedActivity=ActivityRecord{aaa u0 '+main+' t59}':'');
+   if(args.includes('window')){
+    if(mode==='cancel')valid=false;
+    const focused=mode==='main'?main:viewer;
+    return homeWindows(focused,mode==='dialog'?'APPLICATION_ATTACHED_DIALOG':'BASE_APPLICATION').replace(launcher+' t16',focused+' t59');
+   }
+   if(args.includes('keyevent')){assert.equal(reserved,1);if(mode==='lost')throw Object.assign(Error('lost acknowledgment'),{code:1})}
+  });
+  const operation=f.android.backBumblePhotoViewer(()=>valid,()=>{
+   if(mode==='storage')throw Error('save failed');reserved++;if(mode==='reserve-cancel')valid=false;
+  });
+  if(['cancel','reserve-cancel','storage','lost'].includes(mode))await assert.rejects(operation);
+  else assert.equal(await operation,mode==='viewer');
+  const inputs=f.calls.filter(call=>call.args.includes('input'));
+  assert.equal(inputs.length,['viewer','lost'].includes(mode)?1:0,mode);
+  if(inputs.length)assert.deepEqual(inputs[0].args.slice(-3),['input','keyevent','4']);
+ }
+});

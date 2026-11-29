@@ -505,6 +505,20 @@ class Android {
     await this._guardedOn(serial, epoch, ['shell', 'input', 'mouse', 'scroll', String(point.x), String(point.y), '--axis', direction === 'backward' ? 'VSCROLL,1' : 'VSCROLL,-1'], valid);
   }
 
+  async backBumblePhotoViewer(valid, reserve) {
+    if(typeof valid!=='function'||typeof reserve!=='function')throw Error('A current viewer check and durable reservation are required.');
+    const epoch=this.inputEpoch,serial=await this._selected();this._guard(serial,epoch,valid);
+    const viewer=normalizedComponent('com.bumble.app/.ui.profile2.fullscreen.PhotoBrowserActivity');
+    const activity=await this._guardedOn(serial,epoch,['shell','dumpsys','activity','activities'],valid);
+    const resumed=activity.split(/\r?\n/).filter(line=>/\b(?:mResumedActivity|topResumedActivity)\s*[:=]/.test(line));
+    if(!resumed.length||resumed.some(line=>normalizedComponent(line.match(/\bu0\s+([^\s}]+)/)?.[1])!==viewer))return false;
+    const windows=await this._guardedOn(serial,epoch,['shell','dumpsys','window','windows'],valid);
+    if(!focusedHomeWindow(windows,viewer))return false;
+    this._guard(serial,epoch,valid);reserve();this._guard(serial,epoch,valid);
+    await this._guardedOn(serial,epoch,['shell','input','keyevent','4'],valid);
+    return true;
+  }
+
   async scrollProfile({ fraction = .4, duration = 400, direction = 'up', surface } = {}, valid) {
     const epoch = this.inputEpoch;
     if (!Number.isFinite(fraction) || fraction < .2 || fraction > .65 || !Number.isInteger(duration) || duration < 250 || duration > 900 || !['up', 'down'].includes(direction)) throw new Error('Profile scroll requires fraction 0.2–0.65, duration 250–900 ms, and direction up or down.');

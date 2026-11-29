@@ -233,7 +233,7 @@ class MobileController{
   this.reason=this.lastAction?'Counter reset. The earlier action is still unconfirmed and will not be repeated.':'Counter reset. Start a new session when ready.';
   return this.snapshot();
  }
- checkpoint(){const session=this.session.checkpoint();session.count=Math.max(session.count,this.reservedCount);return {version:1,platform:this.platform,session,config:this.config,binding:this.binding,pendingAction:this.lastAction,completionVerification:this.completionVerification,verificationProgress:this.verificationProgress,verificationArmed:this.verificationArmed,...(this.rejectedPhoto?{rejectedPhoto:this.rejectedPhoto}:{}),recoveryAttempts:this.recoveryAttempts,nextFeedRefreshAt:this.nextFeedRefreshAt||0,nextFeedRetryAt:this.nextFeedRetryAt||0,nextHomeLaunchAt:this.nextHomeLaunchAt,loadingFeedRelaunched:this.loadingFeedRelaunched}}
+ checkpoint(){const session=this.session.checkpoint();session.count=Math.max(session.count,this.reservedCount);return {version:1,platform:this.platform,session,config:this.config,binding:this.binding,pendingAction:this.lastAction,completionVerification:this.completionVerification,verificationProgress:this.verificationProgress,verificationArmed:this.verificationArmed,...(this.bumbleViewerBack?.runId===session.runId?{bumbleViewerBack:this.bumbleViewerBack}:{}),...(this.rejectedPhoto?{rejectedPhoto:this.rejectedPhoto}:{}),recoveryAttempts:this.recoveryAttempts,nextFeedRefreshAt:this.nextFeedRefreshAt||0,nextFeedRetryAt:this.nextFeedRetryAt||0,nextHomeLaunchAt:this.nextHomeLaunchAt,loadingFeedRelaunched:this.loadingFeedRelaunched}}
  persist(){if(this.loaded&&this.checkpointStore){try{this.checkpointStore.write(this.checkpoint())}catch(error){this.storageError=error.message;throw Object.assign(error,{code:'MOBILE_STORAGE_FAILURE'})}}}
  notify(){
   // Session.start publishes synchronously before its first await. The new UUID
@@ -259,6 +259,11 @@ class MobileController{
  }
  restoreCheckpoint(saved){
   if(!saved)return;
+  const viewer=saved.bumbleViewerBack;
+  if(viewer&&(this.platform!=='bumble'||Object.keys(viewer).sort().join(',')!=='count,key,runId'||
+    viewer.runId!==saved.session?.runId||typeof viewer.runId!=='string'||!viewer.runId||
+    !Number.isSafeInteger(viewer.count)||viewer.count<0||viewer.count>saved.session.count||!/^[a-f0-9]{64}$/.test(viewer.key)))
+   throw Error('Invalid Bumble viewer recovery receipt.');
   if(saved.verificationArmed!==undefined&&typeof saved.verificationArmed!=='boolean')throw Error('Invalid verification intent.');
   const receipt=saved.completionVerification;
   const progress=saved.verificationProgress;
@@ -308,6 +313,7 @@ class MobileController{
     throw Error('Invalid rejected photo preview verification.');
   }
   this.rejectedPhoto=hint||null;this.heldPromptRefresh=null;
+  this.bumbleViewerBack=viewer||null;
   this.session.restore(saved.session);this.config=Config.normalize(saved.config);this.binding=saved.binding;this.lastAction=saved.pendingAction;this.reservedCount=this.session.count;this.recoveryAttempts=saved.recoveryAttempts;this.nextFeedRefreshAt=saved.nextFeedRefreshAt||0;this.nextFeedRetryAt=saved.nextFeedRetryAt||0;
   this.loadingFeedRelaunched=saved.loadingFeedRelaunched??false;
   this.nextHomeLaunchAt=saved.nextHomeLaunchAt??0;
@@ -715,6 +721,9 @@ class MobileController{
   if(!valid())return;
   try{
    let observed=await this.read(t);this.assert(t,valid);
+   if(this.platform==='bumble'&&observed.kind==='blocked'&&observed.bumblePhotoViewerKey&&!this.lastAction){
+    const recovery=await this.recoverBumbleViewer(observed,t,valid);if(recovery)return recovery;
+   }
    if(this.platform==='hinge'&&observed.kind==='accountLimit'){
     // Keep any dispatched Like and its reserved budget intact. Only the user can
     // resolve this account restriction; feed retries or repeated Likes cannot.
@@ -949,6 +958,8 @@ class MobileController{
    });
    s.screenKey=require('node:crypto').createHash('sha256').update(JSON.stringify([s.screenKey,revisions,ev.commentText])).digest('hex');
   }  if(this.reviewContext&&(this.reviewContext.identity!==s.identity||this.reviewContext.screenKey!==s.screenKey))this.reviewContext=null;
+  if(this.platform==='bumble'&&this.bumbleViewerBack&&raw.foreground==='com.bumble.app'&&
+     (s.kind==='empty'||(s.kind==='profile'&&s.identity)))this.bumbleViewerBack=null;
   if(this.loadingFeedRelaunched&&!this.lastAction&&['profile','empty','feedError','like','likeOffer','conversation'].includes(s.kind))this.loadingFeedRelaunched=false;
   this.observedForeground=raw.foreground;this.screen=s;this.reason='';this.notify();return s;
  }
@@ -1053,6 +1064,39 @@ class MobileController{
   if(dismissibleBumbleScreens.has(after.kind))throw Error('Bumble popup did not close. No further action was attempted.');
   return after;
  }
+ async recoverBumbleViewer(s,t,valid){
+  const session=this.session,key=s.bumblePhotoViewerKey,epoch=session.epoch;
+  const viewer=card=>card?.kind==='blocked'&&card.bumblePhotoViewerKey===key&&/^[a-f0-9]{64}$/.test(key||'')&&
+   !card.identity&&!card.photos?.length&&!card.prompts?.length&&!Object.values(card.controls||{}).some(Boolean)&&!card.composerText?.trim();
+  const scope=()=>JSON.stringify([session.runId,session.count,this.reservedCount,session.endsAt,session.config,this.config,this.binding]);
+  const expected=scope();
+  const owned=()=>valid()&&session.status==='running'&&session.epoch===epoch&&scope()===expected&&
+   !session.timeExpired()&&!session.reachedProfileLimit()&&session.count===this.reservedCount&&
+   this.loaded&&this.checkpointStore&&!this.storageError&&this.isManagedPhone(this.binding)&&this.binding?.serial===t.serial&&
+   !this.lastAction&&!this.draft&&!this.selectedPhoto&&!this.selectedPrompt&&!this.config.autoOpeners&&!this.config.autoSend&&
+   (this.visible||(this.config.swipe.allowBackground&&session.config.allowBackground))&&
+   this.observedForeground==='com.bumble.app'&&viewer(this.screen);
+  if(!viewer(s)||!this.android.backBumblePhotoViewer||!owned())return null;
+  const waiting={retryAfter:30000,phase:'waiting for supported screen'};
+  if(this.bumbleViewerBack?.runId===session.runId&&this.bumbleViewerBack.key===key){
+   this.reason='The Bumble photo viewer has not closed after its one Back request. No vote or Back will be repeated.';return waiting;
+  }
+  if(session.now()<(this.nextFeedRefreshAt||0))return waiting;
+  await this.consent(t);await this.verifyBinding(t);await this.fresh(s,t,owned);this.assert(t,owned);
+  try{
+   const returned=await this.android.backBumblePhotoViewer(()=>{try{this.assert(t,owned);return true}catch{return false}},()=>{
+    this.assert(t,owned);this.bumbleViewerBack={runId:session.runId,count:session.count,key};
+    this.nextFeedRefreshAt=session.now()+300000;this.persist();this.assert(t,owned);
+   });
+   this.assert(t,owned);if(!returned)return waiting;
+   await this.pauseFor(450,t);this.assert(t,owned);const after=await this.read(t);this.assert(t,valid);
+   if(after.kind==='empty'||(after.kind==='profile'&&after.identity))return {retryAfter:1000,phase:'checking next profile'};
+  }catch(error){
+   this.assert(t,valid);
+   if(!transientRead.has(error.code))throw error;
+  }
+  this.reason='Waiting to observe Bumble after the reserved Back request. No profile slot was consumed.';return waiting;
+ }
  async repositionBumbleFooter(s,t,valid=()=>true){
   await this.verifyBinding(t);const current=await this.fresh(s,t,valid);this.assert(t,valid);
   if(!current.footerScrollSurface)throw transientError('The Bumble footer scroll surface changed.');
@@ -1111,7 +1155,7 @@ class MobileController{
   const changeKey=observed=>observed.kind==='empty'?'empty':observed.kind==='profile'&&observed.identity&&observed.identity!==original.identity&&(observed.name!==original.name||(this.platform==='bumble'&&distinctBumbleProfile(original,observed)))?JSON.stringify([observed.identity,observed.name,observed.profileDiscriminator]):null;
   let current=await observe();
   const unidentified=card=>card.kind==='profile'&&card.name&&card.name!==original.name&&!card.identity&&
-   (card.photos||[]).every(p=>p.key&&p.bounds&&!p.like&&!p.text)&&!card.prompts?.length&&Boolean(card.reviewScrollSurface)&&!card.controls?.composer&&!card.controls?.sendLike&&!card.composerText?.trim();
+   (card.photos||[]).every(p=>p.key&&p.bounds&&!p.like&&!p.text)&&!card.prompts?.length&&Boolean(card.reviewScrollSurface||this.identityWheelRoute(card))&&!card.controls?.composer&&!card.controls?.sendLike&&!card.composerText?.trim();
   if(this.platform==='hinge'&&this.loaded&&this.checkpointStore&&pending?.kind==='like'&&unidentified(current)&&
      this.config.swipe.scrollProfile&&(verification||session.status==='running')&&session.now()>=(this.nextFeedRefreshAt||0)){
    const priorValid=valid,epoch=session.epoch,name=current.name;
@@ -1274,6 +1318,10 @@ class MobileController{
   await this.android.scrollProfile(options,()=>{try{this.assert(t,current);return true}catch{return false}});
   this.assert(t,current);return s;
  }
+ identityWheelRoute(s){
+  return Boolean(this.android.wheelDiscover&&this.android.deviceIdentity&&
+   Number.isInteger(s.reviewWheelPoint?.x)&&Number.isInteger(s.reviewWheelPoint?.y)&&wheelLandmarks(s.reviewScrollFrame));
+ }
  async identifyProfile(s,t,valid=()=>true,requireReviewSurface=false){
   if(this.platform!=='hinge'||s.kind!=='profile'||s.identity||(s.photos?.length&&!requireReviewSurface)||!s.name||!this.config.swipe.scrollProfile)return s;
   const name=s.name;
@@ -1282,10 +1330,20 @@ class MobileController{
   const moveLimit=requireReviewSurface?8:3;
   for(let i=0;i<moveLimit&&!s.identity;i++){
    this.assert(t,valid);
-   await this.scrollHinge(s,{fraction:.45,duration:450,direction:'up'},t,valid,requireReviewSurface);
+   let wheel=null;
+   if(requireReviewSurface&&!s.reviewScrollSurface&&this.identityWheelRoute(s)){
+    await this.verifyBinding(t);const before=await this.fresh(s,t,valid);this.assert(t,valid);
+    if(before.reviewScrollSurface||!this.identityWheelRoute(before)||before.name!==name||
+       !isDeepStrictEqual(before.reviewWheelPoint,s.reviewWheelPoint)||!isDeepStrictEqual(before.reviewScrollFrame,s.reviewScrollFrame))
+     throw transientError('The safe identity-review wheel route changed.');
+    wheel=before;
+    await this.android.wheelDiscover(before.reviewWheelPoint,()=>{try{this.assert(t,valid);return true}catch{return false}});
+   }else await this.scrollHinge(s,{fraction:.45,duration:450,direction:'up'},t,valid,requireReviewSurface);
    await this.pauseFor(450,t);this.assert(t,valid);s=await this.read(t);this.assert(t,valid);
    if(s.kind!=='profile')throw transientError('Profile evidence review interrupted: '+(s.reason||'Unrecognized screen.'));
    if(s.name!==name)throw transientError("Profile changed during identity review.");
+   if(wheel&&!wheelAdvanced(wheel.reviewScrollFrame,s.reviewScrollFrame))
+    throw transientError('The identity-review wheel movement was not confirmed. Its pending action remains protected.');
   }
   return s;
  }

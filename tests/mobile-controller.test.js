@@ -4451,3 +4451,116 @@ test('pending Hinge empty-sheet refresh reserves durable cooldown before a faile
   assert.deepEqual(x.calls,[]);
  }
 });
+
+function pendingWheelCard(x,index,{identified=false}={}){
+ return {...x.next,screenKey:'pending-wheel-'+index,reviewScrollSurface:null,scrollSurface:null,
+  identity:identified?'verified-next-profile':null,reviewWheelPoint:{x:64,y:553},
+  reviewScrollFrame:{ownerKey:'bound-scroller',chromeKey:'fixed-chrome',landmarks:[
+   {key:'option-one',x:96,y:800-index*64,width:400,height:40},
+   {key:'option-two',x:96,y:920-index*64,width:400,height:40}]}};
+}
+test('pending Hinge wheel-only review proves each motion and retains the original action budget',async()=>{
+ const x=await pendingIdentityFixture();let moves=0;const before=pendingWheelCard(x,0);x.set(before);
+ x.android.scrollProfile=async()=>assert.fail('A poll is not a drag surface');
+ x.android.wheelDiscover=async(point,valid)=>{
+  assert.equal(valid(),true);assert.deepEqual(point,{x:64,y:553});assert.ok(x.saved().nextFeedRefreshAt>x.now());
+  assert.deepEqual(x.saved().pendingAction,x.initial.pendingAction);moves++;x.set(pendingWheelCard(x,moves,{identified:moves===3}));
+ };
+ assert.equal(await x.run(),true);assert.equal(moves,3);assert.equal(x.saved().session.count,484);
+ assert.equal(x.saved().pendingAction,null);assert.deepEqual(x.calls,[]);
+});
+test('pending Hinge wheel review stops after missing, stationary, reversed or inconsistent motion proof',async()=>{
+ for(const mode of ['stationary','backward','one-landmark','owner','chrome','resize','uneven']){
+  const x=await pendingIdentityFixture();let moves=0;x.set(pendingWheelCard(x,0));
+  x.android.scrollProfile=async()=>assert.fail('Never drag the poll');
+  x.android.wheelDiscover=async()=>{
+   moves++;const after=pendingWheelCard(x,mode==='stationary'?0:mode==='backward'?-1:1);
+   if(mode==='one-landmark')after.reviewScrollFrame.landmarks.pop();
+   if(mode==='owner')after.reviewScrollFrame.ownerKey='different';if(mode==='chrome')after.reviewScrollFrame.chromeKey='different';
+   if(mode==='resize')after.reviewScrollFrame.landmarks[0].width++;
+   if(mode==='uneven')after.reviewScrollFrame.landmarks[0].y-=10;
+   x.set(after);
+  };
+  await assert.rejects(x.run(),undefined,mode);assert.equal(moves,1,mode);assert.equal(x.c.lastAction,x.guard,mode);
+  assert.ok(x.saved().nextFeedRefreshAt>x.now());assert.equal(await x.run(),false);assert.equal(moves,1);
+ }
+});
+async function bumbleViewerFixture(){
+ let saved,now=500000;
+ const viewer=screen({kind:'blocked',name:'',identity:null,screenKey:'native-viewer',photos:[],prompts:[],controls:{},bumblePhotoViewerKey:'a'.repeat(64)});
+ const x=setup(viewer,{platform:'bumble',isManagedPhone:()=>true,checkpointStore:{read:()=>null,write:cp=>saved=structuredClone(cp)}});
+ await x.c.request('config',{mode:'like',swipe:{maxSwipes:1000,sessionMinutes:null,allowBackground:true}});
+ Object.assign(x.c.session,{status:'running',phase:'waiting',runId:'b'.repeat(32),count:3,endsAt:null,config:{...x.c.config.swipe}});
+ x.c.session.now=()=>now;x.c.reservedCount=3;x.c.verificationProgress={runId:x.c.session.runId,count:3};
+ x.c.binding={serial:x.android.serial,avd:'saved-bumble-phone'};x.android.deviceIdentity=async()=>({...x.c.binding});
+ const raw=x.android.hierarchy;x.android.hierarchy=async()=>({...await raw(),foreground:'com.bumble.app'});
+ x.c.persist();
+ const run=()=>{const epoch=x.c.session.epoch;return x.c.sessionStep(x.c.session.config,()=>x.c.session.valid(epoch),()=>assert.fail('Recovery cannot count or vote'),async()=>true,x.c.token())};
+ return {...x,viewer,run,saved:()=>saved,advance:ms=>now+=ms};
+}
+test('the exact Bumble viewer gets one durably reserved nonvoting Back then a fresh People observation',async()=>{
+ const x=await bumbleViewerFixture();let backs=0;
+ x.android.backBumblePhotoViewer=async(valid,reserve)=>{
+  assert.equal(valid(),true);reserve();assert.equal(x.saved().bumbleViewerBack.runId,x.c.session.runId);
+  assert.equal(x.saved().bumbleViewerBack.count,3);assert.ok(x.saved().nextFeedRefreshAt>x.c.session.now());
+  backs++;x.set(screen({screenKey:'people-returned'}));return true;
+ };
+ const outcome=await x.run();assert.ok(outcome.retryAfter);assert.equal(backs,1);assert.equal(x.c.session.count,3);
+ assert.equal(x.saved().verificationProgress.count,3);assert.equal(x.c.lastAction,null);assert.deepEqual(x.calls,[]);
+});
+test('an uncertain or stuck Bumble viewer Back is never repeated on that same viewer, including restart',async()=>{
+ for(const lost of [true,false]){
+  const x=await bumbleViewerFixture();let backs=0;
+  x.android.backBumblePhotoViewer=async(_valid,reserve)=>{reserve();backs++;if(lost)throw Object.assign(Error('lost'),{code:'ANDROID_COMMAND_TIMEOUT'});return true};
+  await x.run();x.advance(300001);await x.run();const cp=structuredClone(x.saved());
+  x.c.restoreCheckpoint(cp);x.c.session.status='running';await x.run();
+  assert.equal(backs,1);assert.equal(x.c.session.count,3);assert.ok(x.saved().bumbleViewerBack);assert.deepEqual(x.calls,[]);
+ }
+});
+test('Bumble viewer recovery rejects other blocked screens, drafts, pending actions and changed ownership',async()=>{
+ for(const mode of ['unknown','draft','pending','unmanaged','input','pause','storage']){
+  const x=await bumbleViewerFixture();let backs=0;
+  if(mode==='unknown')delete x.viewer.bumblePhotoViewerKey;
+  if(mode==='draft')x.c.draft={text:'unsent'};
+  if(mode==='pending')x.c.lastAction={kind:'like',identity:'earlier',name:'Earlier'};
+  if(mode==='unmanaged')x.c.isManagedPhone=()=>false;
+  const write=x.c.checkpointStore.write;
+  x.c.checkpointStore.write=cp=>{if(cp.bumbleViewerBack){
+   if(mode==='storage')throw Error('cannot save');if(mode==='input')x.android.cancelInput();if(mode==='pause')x.c.session.pause();
+  }write(cp)};
+  x.android.backBumblePhotoViewer=async(valid,reserve)=>{reserve();if(!valid())throw Error('canceled');backs++;return true};
+  await x.run().catch(()=>{});assert.equal(backs,0,mode);assert.equal(x.c.session.count,3,mode);assert.deepEqual(x.calls,[],mode);
+ }
+});
+
+test('native Hinge option poll wheels through verified frames and reobserves the static-photo endpoint without voting',async()=>{
+ const x=await pendingIdentityFixture(),{nativeOptionPoll}=require('./fixtures/hinge-native-option-poll.cjs');
+ const parse=require('../desktop/mobile-screen.cjs').readScreen;let moves=0,identifiedReads=0;
+ x.c.readScreen=parse;x.c.readEvidence=async s=>({hashes:s.photos.map(()=> '0123456789abcdef')});
+ x.android.hierarchy=async()=>{
+  if(moves>=5)identifiedReads++;
+  return {xml:nativeOptionPoll({offset:moves*128,nextPhoto:moves>=5}),foreground:'co.hinge.app'};
+ };
+ x.android.scrollProfile=async()=>assert.fail('The native poll has no drag route');
+ x.android.wheelDiscover=async(point,valid)=>{
+  assert.equal(valid(),true);assert.ok(Number.isInteger(point.x)&&Number.isInteger(point.y));
+  assert.deepEqual(x.saved().pendingAction,x.initial.pendingAction);moves++;
+ };
+ // The final scroll reveals a static photo while losing a second poll landmark.
+ // Observe it again independently; never infer successful motion from that alone.
+ await assert.rejects(x.run(),/movement was not confirmed/);
+ assert.equal(moves,5);assert.equal(x.c.lastAction,x.guard);
+ assert.equal(await x.run(),true);assert.ok(identifiedReads>=3);assert.equal(moves,5);
+ assert.equal(x.saved().session.count,484);assert.equal(x.saved().pendingAction,null);assert.deepEqual(x.calls,[]);
+});
+test('the native Bumble viewer fixture grants recovery while an extra native control blocks it',async()=>{
+ const fs=require('node:fs'),parse=require('../desktop/mobile-screen.cjs').readScreen;
+ const xml=fs.readFileSync('tests/fixtures/mobile/bumble-photo-viewer.xml','utf8');
+ for(const supported of [true,false]){
+  const x=await bumbleViewerFixture();let backs=0;
+  const altered=xml.replace('</hierarchy>','<node package="com.bumble.app" class="android.widget.EditText" text="draft" enabled="true" bounds="[20,400][500,500]" /></hierarchy>');
+  x.c.readScreen=parse;x.android.hierarchy=async()=>({xml:supported?xml:altered,foreground:'com.bumble.app'});
+  x.android.backBumblePhotoViewer=async(valid,reserve)=>{assert.equal(valid(),true);reserve();backs++;return true};
+  await x.run().catch(()=>{});assert.equal(backs,supported?1:0);assert.equal(x.c.session.count,3);assert.deepEqual(x.calls,[]);
+ }
+});

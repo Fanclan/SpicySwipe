@@ -3,6 +3,44 @@ const node=(attrs='',children='')=>'<node package="com.bumble.app" enabled="true
 const card=(name='Sample',order=2)=>node('drawing-order="'+order+'"',node('resource-id="com.bumble.app:id/profile_root_container"',node('resource-id="com.bumble.app:id/encountersGridProfile_list"',node('content-desc="'+name+'’s main photo"')+node('text="'+name+', 28"'))));
 const feed=(cards=card())=>'<hierarchy>'+node('resource-id="com.bumble.app:id/mainApp_root"',node('resource-id="com.bumble.app:id/encountersStackContainer"',cards)+node('selected="true"',node('content-desc="People"')))+'</hierarchy>';
 const read=(xml,extra={})=>readScreen(xml,{platform:'bumble',foreground:'com.bumble.app',photoIdentity:'0123456789abcdef',...extra});
+const photoViewer=require('node:fs').readFileSync(require('node:path').join(__dirname,'fixtures/mobile/bumble-photo-viewer.xml'),'utf8');
+test('Bumble exact fullscreen photo viewer exposes only a nonvoting recovery marker',()=>{
+ const s=read(photoViewer);
+ assert.equal(s.kind,'blocked');assert.match(s.bumblePhotoViewerKey,/^[a-f0-9]{64}$/);
+ assert.equal(s.identity,null);assert.equal(s.profileDiscriminator,null);assert.equal(s.name,'');
+ assert.deepEqual(s.photos,[]);assert.deepEqual(s.prompts,[]);assert.ok(Object.values(s.controls).every(x=>!x));
+ assert.equal(read(photoViewer,{photoIdentity:'fedcba9876543210'}).bumblePhotoViewerKey,s.bumblePhotoViewerKey);
+ assert.ok(!read(feed()).bumblePhotoViewerKey);
+ assert.ok(!read(photoViewer,{foreground:'co.hinge.app'}).bumblePhotoViewerKey);
+});
+test('Bumble photo-viewer recovery rejects incomplete, interactive or overlaid lookalikes',()=>{
+ const changedNode=(needle,change)=>photoViewer.replace(/<node\b[^>]*>/g,tag=>tag.includes(needle)?change(tag):tag);
+ const variants=[
+  photoViewer.replace('photoBrowser_elasticDismiss','unknown_container'),
+  photoViewer.replace('photoBrowser_recycler','unknown_recycler'),
+  photoViewer.replace('photo_browser_item_image','unknown_image'),
+  photoViewer.replace('Send SuperSwipe','Like'),
+  photoViewer.replace('com.bumble.app','com.android.systemui'),
+  changedNode('photoBrowser_superswipe',tag=>tag.replace('clickable="true"','clickable="false"')),
+  changedNode('photoBrowser_superswipe',tag=>tag.replace('[520,976][640,1096]','[0,0][720,1280]')),
+  changedNode('photoBrowser_recycler',tag=>tag.replace('scrollable="false"','scrollable="true"')),
+  changedNode('photo_browser_item_image',tag=>tag.replace('clickable="false"','clickable="true"')),
+  changedNode('photo_browser_item_image',tag=>tag.replace('text=""','text="Profile details"')),
+  changedNode('photoBrowser_background',tag=>tag.replace('enabled="true"','enabled="false"')),
+  changedNode('photoBrowser_background',tag=>tag.replace('hint=""','hint="Message"')),
+  changedNode('photoBrowser_background',tag=>tag.replace('selected="false"','selected="true"')),
+  changedNode('photoBrowser_background',tag=>tag.replace('hint=""','hint="" editable="true"')),
+  changedNode('photoBrowser_background',tag=>tag.replace('hint=""','hint="" visible-to-user="false"')),
+  photoViewer.replace('</hierarchy>',node('content-desc="Close" clickable="true"')+'</hierarchy>'),
+  photoViewer.replace('</hierarchy>',node('visible-to-user="false"')+'</hierarchy>'),
+  photoViewer.replace('class="android.widget.ScrollView"','class="android.widget.EditText"'),
+  photoViewer.replaceAll('[0,48][720,1232]','[0,48][720,1280]'),
+ ];
+ for(const xml of variants){
+  assert.notEqual(xml,photoViewer);const s=read(xml);
+  assert.equal(s.kind,'blocked');assert.ok(!s.bumblePhotoViewerKey);assert.ok(Object.values(s.controls).every(x=>!x));
+ }
+});
 // Public reminder copy and synthetic native nodes only; no account pictures or names.
 function composeReminder(kind='matches'){
  const n=(type,box,attributes={},children='')=>{

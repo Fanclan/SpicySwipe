@@ -1209,6 +1209,71 @@ test('partial native fragments expose only verified wheel geometry and never tur
  assert.equal(read(feed(),{foreground:'other.app'}).kind,'blocked');
 });
 
+test('native option poll exposes only a passive gutter wheel route and private motion landmarks',()=>{
+ const {nativeOptionPoll}=require('./fixtures/hinge-native-option-poll.cjs'),s=read(nativeOptionPoll());
+ assert.equal(s.kind,'profile');assert.equal(s.identity,null);assert.deepEqual(s.photos,[]);assert.deepEqual(s.prompts,[]);
+ assert.ok(Object.values(s.controls).every(value=>value===null));assert.equal(s.reviewScrollSurface,null);
+ assert.deepEqual(s.reviewWheelPoint,{x:64,y:553});
+ assert.match(s.reviewScrollFrame.ownerKey,/^[a-f0-9]{64}$/);assert.match(s.reviewScrollFrame.chromeKey,/^[a-f0-9]{64}$/);
+ assert.deepEqual(s.reviewScrollFrame.landmarks.map(({x,y,width,height})=>[x,y,width,height]),
+  [[88,472,544,162],[88,658,544,162],[88,844,544,162]]);
+ assert.equal(new Set(s.reviewScrollFrame.landmarks.map(mark=>mark.key)).size,3);
+ assert.doesNotMatch(JSON.stringify(s.reviewScrollFrame),/Example|Option|weekend/);
+});
+test('native poll wheel navigation survives a clipped heading and yields to the next static photo',()=>{
+ const {nativeOptionPoll}=require('./fixtures/hinge-native-option-poll.cjs');
+ let previous=read(nativeOptionPoll({offset:-128}));
+ for(const offset of [0,128,256,384,512]){
+  const s=read(nativeOptionPoll({offset}));
+  assert.equal(s.kind,'profile');assert.equal(s.identity,null);assert.equal(s.reviewScrollSurface,null);
+  assert.ok(s.reviewWheelPoint);assert.ok(s.reviewScrollFrame);
+  assert.ok(s.reviewWheelPoint.x+12<88,'wheel margin stays outside every answer row');
+  assert.ok(s.reviewWheelPoint.y+12<948,'wheel margin avoids the fixed Skip button');
+  const frame=s.reviewScrollFrame,before=previous.reviewScrollFrame;
+  assert.equal(frame.ownerKey,before.ownerKey);assert.equal(frame.chromeKey,before.chromeKey);
+  const common=frame.landmarks.filter(mark=>before.landmarks.some(old=>old.key===mark.key&&old.width===mark.width&&old.height===mark.height));
+  assert.ok(common.length>=2,'two unchanged independent answer labels verify each move');
+  for(const mark of common)assert.equal(before.landmarks.find(old=>old.key===mark.key).y-mark.y,128);
+  assert.ok(Object.values(s.controls).every(value=>value===null));previous=s;
+ }
+ const photo=read(nativeOptionPoll({offset:640,nextPhoto:true}),{photoIdentity:'0123456789abcdef'});
+ assert.equal(photo.kind,'profile');assert.ok(photo.identity);
+ assert.deepEqual(photo.reviewScrollSurface,{x:40,y:454,width:640,height:640});
+});
+test('native poll gutter navigation rejects changed option ownership, interactive decorations and overlays',()=>{
+ const {nativeOptionPoll}=require('./fixtures/hinge-native-option-poll.cjs'),xml=nativeOptionPoll();
+ const mutate=(id,from,to)=>xml.replace(new RegExp('(<node resource-id="'+id+'"[^>]*?)'+from),(_,prefix)=>prefix+to);
+ const overlay='<node package="co.hinge.app" class="android.view.View" enabled="true" clickable="false" bounds="[52,400][76,1006]" content-desc="Unowned overlay"/>';
+ const variants=[
+  mutate('native-poll-heading','class="android.view.View"','class="android.widget.TextView"'),
+  xml.replace('Prompt: Pick an example weekend','Unrelated heading'),
+  mutate('native-poll-options','clickable="false"','clickable="true"'),
+  mutate('native-option-row-0','clickable="true"','clickable="false"'),
+  mutate('native-option-row-1','scrollable="false"','scrollable="true"'),
+  mutate('native-option-row-2','checked="false"','checked="true"'),
+  mutate('native-option-0','class="android.view.View"','class="android.widget.TextView"'),
+  mutate('native-option-button-0','clickable="false"','clickable="true"'),
+  mutate('native-option-glyph-1','long-clickable="false"','long-clickable="true"'),
+  mutate('native-option-text-0','text=""','text="Unrecognized decoration"'),
+  xml.replace('[544,525][600,581]','[544,400][600,456]'),
+  mutate('native-option-button-0','bounds="\\[88,472\\]\\[632,634\\]"','bounds="[88,473][632,634]"'),
+  xml.replace('Option: Example two','Option: Example one'),
+  xml.replaceAll('[88,','[50,'),
+  mutate('native-poll-behind','drawing-order="2"','drawing-order="4"'),
+  nativeOptionPoll({extra:overlay}),
+  nativeOptionPoll({extra:overlay.replace('package="co.hinge.app"','package="other.app"')}),
+  mutate('native-poll-viewport','scrollable="true"','scrollable="false"'),
+  mutate('native-poll-discover','selected="true"','selected="false"'),
+  nativeOptionPoll({offset:640}),
+ ];
+ for(const sample of variants){
+  assert.notEqual(sample,xml);const s=read(sample);
+  assert.equal(s.reviewWheelPoint??null,null);assert.equal(s.reviewScrollFrame??null,null);
+  assert.equal(s.controls.like,null);assert.equal(s.controls.sendLike,null);
+ }
+ assert.equal(read(xml,{foreground:'other.app'}).kind,'blocked');
+});
+
 test('captioned native video exposes navigation without identity or voting controls',()=>{
  const {captionedVideo}=require('./fixtures/hinge-captioned-video.cjs'),xml=captionedVideo();
  for(const sample of [xml,xml.replace('class="rol"','class="ycl"')]){

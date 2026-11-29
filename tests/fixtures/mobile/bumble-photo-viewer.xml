@@ -1,0 +1,27 @@
+<hierarchy rotation="0">
+ <node text="" resource-id="" class="android.widget.FrameLayout" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,0][720,1280]" hint="">
+  <node text="" resource-id="" class="android.widget.LinearLayout" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,0][720,1280]" hint="">
+   <node text="" resource-id="" class="android.widget.FrameLayout" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,0][720,1280]" hint="">
+    <node text="" resource-id="com.bumble.app:id/action_bar_root" class="android.widget.FrameLayout" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,0][720,1280]" hint="">
+     <node text="" resource-id="android:id/content" class="android.widget.FrameLayout" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,0][720,1280]" hint="">
+      <node text="" resource-id="com.bumble.app:id/photoBrowser_background" class="android.widget.FrameLayout" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,0][720,1280]" hint="">
+       <node text="" resource-id="com.bumble.app:id/photoBrowser_elasticDismiss" class="android.widget.FrameLayout" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,48][720,1232]" hint="">
+        <node text="" resource-id="" class="android.widget.ScrollView" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,48][720,1232]" hint="">
+         <node text="" resource-id="com.bumble.app:id/photoBrowser_recycler" class="androidx.recyclerview.widget.RecyclerView" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,48][720,1232]" hint="">
+          <node text="" resource-id="" class="android.widget.FrameLayout" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,48][720,1232]" hint="">
+           <node text="" resource-id="com.bumble.app:id/photo_browser_item_image" class="android.widget.ViewFlipper" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,48][720,1232]" hint="">
+            <node text="" resource-id="" class="android.widget.ImageView" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,48][720,1232]" hint="" />
+           </node>
+          </node>
+         </node>
+        </node>
+        <node text="" resource-id="com.bumble.app:id/photoBrowser_superswipe" class="android.widget.ImageView" package="com.bumble.app" content-desc="Send SuperSwipe" checkable="false" checked="false" clickable="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[520,976][640,1096]" hint="" />
+       </node>
+      </node>
+     </node>
+    </node>
+   </node>
+  </node>
+  <node text="" resource-id="android:id/navigationBarBackground" class="android.view.View" package="com.bumble.app" content-desc="" checkable="false" checked="false" clickable="false" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" enabled="true" bounds="[0,1232][720,1280]" hint="" />
+ </node>
+</hierarchy>

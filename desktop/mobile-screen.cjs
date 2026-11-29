@@ -104,9 +104,71 @@ function visibleVerticalMedia(item, owner) {
  }
  return null;
 }
-// A wheel scroll has no touch path. Only static native text with an unambiguous hit
-// margin qualifies; two independent landmarks allow the controller to verify motion.
-function staticWheelFrame(visible,owner,display,discover,kids,backdrops,measurementOnly,behindDiscover) {
+// Native answer rows are interactive across their entire bounds. Their labels
+// can measure motion, but input belongs only to the surrounding passive gutter.
+function nativePollWheels(visible,owner,display,kids,behindDiscover) {
+ const viewport=bounds(owner), results=[];
+ const passive=n=>n?.enabled&&n.a.clickable==='false'&&!['scrollable','long-clickable','focusable','focused','checkable','checked','selected','password'].some(k=>n.a[k]==='true');
+ const view=n=>n?.a.class==='android.view.View'&&passive(n),blank=n=>view(n)&&!label(n);
+ const same=(a,b)=>Boolean(bounds(a)&&bounds(b)&&a.a.bounds===b.a.bounds);
+ const inside=(a,b)=>a&&b&&a.x>=b.x&&a.y>=b.y&&a.x+a.width<=b.x+b.width&&a.y+a.height<=b.y+b.height;
+ const order=n=>/^\d{1,5}$/.test(n?.a['drawing-order']||'')?Number(n.a['drawing-order']):NaN;
+ for(const card of kids(owner)){
+  const [body]=kids(card),outer=bounds(card),panel=body&&bounds(body);
+  if(!blank(card)||kids(card).length!==1||!blank(body)||!outer||!panel||
+     outer.x!==panel.x||outer.width!==panel.width||outer.y+outer.height!==panel.y+panel.height||
+     !(same(card,body)||(outer.y<viewport.y&&panel.y===viewport.y))||!fullyVisible(body))continue;
+  const parts=kids(body),backdrops=parts.filter(n=>blank(n)&&!kids(n).length&&same(n,card));
+  const headings=parts.filter(n=>view(n)&&!kids(n).length&&/^Prompt: (?!.*\. Answer: ).+/.test(label(n))&&!clean(n.a.text));
+  const groups=parts.filter(n=>blank(n)&&kids(n).length);
+  if(backdrops.length!==1||groups.length!==1||headings.length>1||parts.length!==2+headings.length||
+     (!headings.length&&outer.y>=viewport.y))continue;
+  const backdrop=backdrops[0],group=groups[0],g=bounds(group);
+  if(!inside(g,panel)||!(order(backdrop)<order(group))||
+     (headings.length&&(!inside(bounds(headings[0]),panel)||!(order(backdrop)<order(headings[0])))))continue;
+  const rows=kids(group),labels=[],landmarks=[];
+  if(rows.length<2||rows.length>4)continue;
+  let previous=null,valid=true;
+  for(const row of rows){
+   const b=bounds(row),children=kids(row);
+   if(row.a.class!=='android.view.View'||!row.enabled||row.a.clickable!=='true'||row.a.focusable!=='true'||
+      ['scrollable','long-clickable','focused','checkable','checked','selected','password'].some(k=>row.a[k]==='true')||
+      !b||!inside(b,g)||b.x!==g.x||b.width!==g.width||(previous&&b.y<previous.y+previous.height+12)||children.length!==4){valid=false;break}
+   const names=children.filter(n=>view(n)&&!kids(n).length&&/^Option: .+/.test(label(n))&&!clean(n.a.text)&&same(n,row));
+   const buttons=children.filter(n=>n.a.class==='android.widget.Button'&&passive(n)&&!label(n)&&!kids(n).length&&same(n,row));
+   const decorations=children.filter(n=>blank(n)&&!kids(n).length).sort((a,b)=>(bounds(a)?.x??0)-(bounds(b)?.x??0));
+   const text=decorations[0]&&bounds(decorations[0]),glyph=decorations[1]&&bounds(decorations[1]);
+   if(names.length!==1||buttons.length!==1||decorations.length!==2||!inside(text,b)||!inside(glyph,b)||
+      glyph.width!==glyph.height||text.x+text.width+12>glyph.x||labels.includes(label(names[0]))){valid=false;break}
+   labels.push(label(names[0]));previous=b;
+   // A row clipped at the viewport edge can resize during motion; never use it as a landmark.
+   if(fullyVisible(names[0])&&b.y>viewport.y&&b.y+b.height<viewport.y+viewport.height)
+    landmarks.push({key:hash(['discover-native-option',label(names[0])]),...b});
+  }
+  if(!valid||landmarks.length<2)continue;
+  const margin=12,x=Math.floor((panel.x+g.x)/2);
+  if(x-margin<=panel.x||x+margin>=g.x||x<display.x+24||x>display.x+display.width-24)continue;
+  const lineage=[];for(let n=backdrop;n?.tag==='node';n=n.parent)lineage.push(n);
+  let point=null;
+  for(const mark of landmarks){
+   const y=Math.floor(mark.y+mark.height/2);
+   if(y-margin<=panel.y||y+margin>=panel.y+panel.height||y<display.y+display.height*.1+margin||y>=display.y+display.height*.9-margin)continue;
+   const covered=visible.some(n=>{
+    const b=bounds(n);if(!b)return true;
+    if(x+margin<b.x||x-margin>=b.x+b.width||y+margin<b.y||y-margin>=b.y+b.height)return false;
+    if(lineage.includes(n))return false;
+    const [child]=kids(n);
+    return !behindDiscover(n,b)&&!(kids(n).length===1&&behindDiscover(child,bounds(child)));
+   });
+   if(!covered){point={x,y};break}
+  }
+  if(point)results.push({point,landmarks});
+ }
+ return results;
+}
+// A wheel scroll has no touch path. Verified passive native text or a poll gutter
+// supplies its hit point; two independent landmarks allow verification of motion.
+function staticWheelFrame(visible,owner,display,discover,kids,backdrops,measurementOnly,behindDiscover,polls=[]) {
  const viewport=bounds(owner), skips=visible.filter(n=>/^Skip .+/.test(label(n)));
  if (skips.length!==1 || skips[0].a.class!=='android.widget.Button' || !skips[0].enabled ||
      skips[0].a.clickable!=='true' || !fullyVisible(skips[0])) return null;
@@ -120,10 +182,10 @@ function staticWheelFrame(visible,owner,display,discover,kids,backdrops,measurem
   /(?:Button|EditText|Picker|SeekBar|Spinner|Switch|TabWidget|WebView)$/.test(n.a.class || '');
  if (path(owner).some(n=>interactive(n,n===owner))) return null;
  const texts=visible.filter(n=>n.a.class==='android.widget.TextView' && label(n) && path(n).includes(owner));
- if (!texts.length || texts.length>64) return null;
+ if ((!texts.length&&!polls.length) || texts.length>64 || polls.length>1) return null;
  const keyFor=n=>hash(['discover-text',n.a['resource-id'] || '',label(n)]);
- const keys=texts.map(keyFor), landmarks=[];
- let point=null;
+ const keys=texts.map(keyFor), landmarks=polls.flatMap(poll=>poll.landmarks);
+ let point=polls[0]?.point||null;
  for (const [i,n] of texts.entries()) {
   const lineage=path(n), depth=lineage.indexOf(owner), b=bounds(n), measured=measurementOnly.get(n);
   if (keys.indexOf(keys[i])!==keys.lastIndexOf(keys[i]) || /^(?:(?:elapsed|remaining) time:|\d{1,2}:\d{2}(?::\d{2})?$)/i.test(label(n)) ||
@@ -308,7 +370,8 @@ function alternateScrollSurface(visible,owner,display,mediaSurface,geometry) {
   });
   if (!blocked) candidates.push({bounds:{x,y:top,width,height:bottom-top},clipped:!sameBox(card,body)});
  }
- const wheel=staticWheelFrame(visible,owner,display,geometry.discover,kids,headingBackdrops,measurementOnly,behindDiscover);
+ const polls=nativePollWheels(visible,owner,display,kids,behindDiscover);
+ const wheel=staticWheelFrame(visible,owner,display,geometry.discover,kids,headingBackdrops,measurementOnly,behindDiscover,polls);
  if (wheel) {geometry.wheelPoint=wheel.point;geometry.scrollFrame=wheel.frame;}
  if (mediaSurface) return mediaSurface;
  if (candidates.length!==1) return null;

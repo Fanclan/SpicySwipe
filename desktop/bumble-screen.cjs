@@ -1,4 +1,41 @@
 'use strict';
+// This native fullscreen viewer has no ordinary voting or dismissal control.
+// Its exact chrome grants only a marker; the Android layer must independently
+// verify PhotoBrowserActivity before a controller may issue one bounded Back.
+function photoViewer(nodes,visible,{bounds,fullyVisible,hash}){
+ const id=name=>'com.bumble.app:id/'+name;
+ const full=[0,0,720,1280],image=[0,48,720,1184];
+ const schema=[
+  [-1,'android.widget.FrameLayout','',full],
+  [0,'android.widget.LinearLayout','',full],
+  [1,'android.widget.FrameLayout','',full],
+  [2,'android.widget.FrameLayout',id('action_bar_root'),full],
+  [3,'android.widget.FrameLayout','android:id/content',full],
+  [4,'android.widget.FrameLayout',id('photoBrowser_background'),full],
+  [5,'android.widget.FrameLayout',id('photoBrowser_elasticDismiss'),image],
+  [6,'android.widget.ScrollView','',image],
+  [7,'androidx.recyclerview.widget.RecyclerView',id('photoBrowser_recycler'),image],
+  [8,'android.widget.FrameLayout','',image],
+  [9,'android.widget.ViewFlipper',id('photo_browser_item_image'),image],
+  [10,'android.widget.ImageView','',image],
+  [6,'android.widget.ImageView',id('photoBrowser_superswipe'),[520,976,120,120]],
+  [0,'android.view.View','android:id/navigationBarBackground',[0,1232,720,48]]
+ ];
+ if(nodes.length!==schema.length||visible.length!==schema.length||nodes[0].parent?.tag!=='hierarchy'||
+    nodes[0].parent.a.rotation!=='0')return null;
+ const scale=bounds(nodes[0])?.width/720;
+ if(!Number.isFinite(scale)||scale<=0)return null;
+ for(const [i,[parent,type,resource,frame]]of schema.entries()){
+  const n=nodes[i],box=bounds(n);
+  if((parent>=0&&n.parent!==nodes[parent])||n.a.class!==type||(n.a['resource-id']||'')!==resource||
+     n.a.package!=='com.bumble.app'||n.a.enabled!=='true'||!n.enabled||!fullyVisible(n)||
+     n.a.text||(n.a['content-desc']||'')!==(i===12?'Send SuperSwipe':'')||n.a.hint||
+     n.a.clickable!==(i===12?'true':'false')||n.a.focusable!==([7,8,12].includes(i)?'true':'false')||n.a.scrollable!=='false'||
+     ['focused','selected','checked','checkable','password','long-clickable','context-clickable','editable'].some(k=>n.a[k]==='true')||
+     !box||['x','y','width','height'].some((key,j)=>box[key]!==frame[j]*scale))return null;
+ }
+ return hash(['bumble-photo-viewer',nodes.map(n=>[n.a.class,n.a['resource-id']||'',bounds(n)])]);
+}
 const premiumBenefitOrder=new Map([
  ['You have 1 chat expiring soon. Go take a look!',0],
  ['Don’t forget to use your 2 Spotlights',1],['You have 2 new Spotlights to use',1],
@@ -287,6 +324,11 @@ module.exports=function readBumble(xml,options,h){
  result.screenKey=hash(nodes.map(n=>n.a));
  if(!nodes.length||nodes.some(n=>n.a.package&&n.a.package!=='com.bumble.app'))return block('Another app or system overlay is visible. Return to Bumble.');
  const visible=nodes.filter(n=>n.visible),id=name=>visible.filter(n=>n.a['resource-id']==='com.bumble.app:id/'+name),find=text=>visible.filter(n=>label(n)===text);
+ if(nodes.some(n=>/\/photoBrowser_|\/photo_browser_item_image$/.test(n.a['resource-id']||''))){
+  const key=photoViewer(nodes,visible,h);
+  if(key)result.bumblePhotoViewerKey=key;
+  return block(key?'Close the Bumble photo viewer to return to People.':'The Bumble photo viewer could not be verified.');
+ }
  const idVerifyPromo=['Want more matches and more eyes on you?','It’s time to ID Verify!'].some(s=>find(s).length);
  if(idVerifyPromo){
   const dismiss=idVerifyPromoDismiss(nodes,visible,h);
