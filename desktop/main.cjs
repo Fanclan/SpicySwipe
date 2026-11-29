@@ -162,7 +162,9 @@ function guardNavigation(contents, local = false) {
 function ensureTinder() {
   if (tinder && !tinder.webContents.isDestroyed()) return;
   tinder = new WebContentsView({webPreferences:{preload:path.join(__dirname,'generated','tinder-preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false,partition:'persist:tinder',backgroundThrottling:false}});
-  window.contentView.addChildView(tinder); tinder.setVisible(false);
+  // Web rendering is independent of client presence; settings govern background work.
+  window.contentView.addChildView(tinder); tinder.setVisible(webMode);
+  if(webMode)tinder.setBounds({x:0,y:0,width:600,height:780});
   guardNavigation(tinder.webContents);
   (webLocation || locationPermission).attach(tinder.webContents.session);
   tinder.webContents.on('did-start-navigation', (details,url,sameDocument,isMainFrame) => {
@@ -236,14 +238,14 @@ async function dispatch(action,data={}) {
   if (action==='platform') {
     if (!['tinder','hinge','bumble'].includes(data.platform)) throw Error('Unknown platform.');
     if(activePlatform!==data.platform)closeAndroidWindow();
-    activePlatform=data.platform; if(tinder){tinder.setVisible(activePlatform==='tinder'&&viewVisible);tinder.webContents.send('tinder:settings',tinderSettings(await service.request('load')));} return {platform:activePlatform};
+    activePlatform=data.platform; if(tinder){tinder.setVisible(webMode || (activePlatform==='tinder'&&viewVisible));tinder.webContents.send('tinder:settings',tinderSettings(await service.request('load')));} return {platform:activePlatform};
   }
   if (action==='openTinder') {ensureTinder();return {opened:true};}
   if (action==='reloadTinder') {ensureTinder();await page('stop').catch(()=>{});tinder.webContents.reload();return {ok:true};}
   if (action==='bounds') {
     const [width,height]=window.getContentSize(); const bounds=P.validateBounds(data,{width,height});
     viewVisible=Boolean(data.visible)&&activePlatform==='tinder';
-    if(tinder){tinder.setBounds(bounds);tinder.setVisible(viewVisible && bounds.width>0 && bounds.height>0);}return {ok:true};
+    if(tinder){tinder.setBounds(bounds);tinder.setVisible(webMode || (viewVisible && bounds.width>0 && bounds.height>0));}return {ok:true};
   }
   if(action==='page') {
     if(data.action==='context'&&((activePlatform!=='tinder'&&data.platform!=='tinder')||!tinder||tinder.webContents.isDestroyed())){

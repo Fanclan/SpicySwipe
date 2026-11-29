@@ -6,7 +6,7 @@ async function setup(androidConfig,checkpoints={},permissions={},web){
  const handlers={},events={},windows=[],views=[],opened=[],commands=[],savedAndroid=[],androidOptions=[];let commandGate,menu,webRequest,promptCount=0;const permissionFiles=new Map();if(permissions.saved)permissionFiles.set("location-permission.json",JSON.stringify(permissions.saved));let promptAnswer=0,settings={sidebarConsentGiven:true,messagingConfig:{autoSend:true}};
  class Contents extends EventEmitter{constructor(){super();this.mainFrame={url:''};this.messages=[];this.session={setPermissionRequestHandler:fn=>this.permissionRequest=fn,setPermissionCheckHandler:fn=>this.permissionCheck=fn};}getURL(){return this.mainFrame.url}isDestroyed(){return false}setWindowOpenHandler(fn){this.open=fn}send(channel,data){this.messages.push({channel,data});if(channel==='tinder:command')queueMicrotask(()=>events['tinder:result']({sender:this,senderFrame:this.mainFrame},{id:data.id,result:web?.renderer?.(data)||{connected:true,session:{status:'paused'}}}));}async loadURL(url){this.mainFrame.url=url}close(){}reload(){this.reloadCount=(this.reloadCount||0)+1}}
  class Window extends EventEmitter{constructor(options){super();this.options=options;this.webContents=new Contents();this.contentView={addChildView:()=>{}};windows.push(this);}async loadFile(file){this.webContents.mainFrame.url=require('node:url').pathToFileURL(file).href;}getContentSize(){return [1200,800]}isDestroyed(){return Boolean(this.destroyed)}show(){} focus(){} close(){this.destroyed=true;this.emit('closed');} }
- class View{constructor(){this.webContents=new Contents();views.push(this)}setVisible(v){this.visible=v}setBounds(b){this.bounds=b}}
+ class View{constructor(){this.webContents=new Contents();views.push(this)}setVisible(v){this.visible=v}setBounds(b){this.bounds=b;this.boundsAtURL=this.webContents.getURL()}}
  class Service{async request(){if(web?.loadGate)await web.loadGate;return web?.settings||settings}async transaction(update){return web.settings=await update(web.settings)}}
  class Android{constructor(options){androidOptions.push(options);this.serial=null;this.inputEpoch=0}cancelInput(){this.inputEpoch++}async type(text){commands.push(text);if(commandGate)await commandGate;return {ok:true}}async select(serial){this.serial=serial;return {serial}}async deviceIdentity(){return {serial:this.serial,...(web?.deviceAvd?{avd:web.deviceAvd}:{})}}async inspect(){if(!this.serial)throw Error('Select a device');return {serial:this.serial}}async screenshot(){return 'frame'}async isAppInstalled(platform){return platform==='hinge'}async key(key){commands.push(key);return {key}}async status(){return {devices:[]}}dispose(){}}
  const app=new EventEmitter();Object.assign(app,{requestSingleInstanceLock:()=>true,whenReady:()=>Promise.resolve(),getPath:()=>web?.folder||'/tmp/spicy-test',getVersion:()=> '3.0.0',quit:()=>{}});
@@ -18,7 +18,22 @@ async function setup(androidConfig,checkpoints={},permissions={},web){
 }
 test('desktop IPC rejects foreign contents and subframes',async()=>{const x=await setup();await assert.rejects(x.handlers['desktop:request']({sender:{},senderFrame:{}},'load'),/Untrusted/);await assert.rejects(x.handlers['desktop:request']({...x.event,senderFrame:{url:x.ui.mainFrame.url}},'load'),/Untrusted/);assert.equal((await x.call('load')).sidebarConsentGiven,true);});
 test('setup guide and disconnected context work before opening Tinder',async()=>{const x=await setup();await x.call('android:docs');assert.equal(x.opened[0],'https://developer.android.com/studio/run/managing-avds');assert.equal((await x.call('page',{action:'context'})).connected,false);});
-test('platform switching preserves Tinder consent and running controls',async()=>{const x=await setup();await x.call('openTinder');const wc=x.views[0].webContents;await x.call('platform',{platform:'hinge'});const sent=wc.messages.findLast(m=>m.channel==='tinder:settings');assert.equal(sent.data.sidebarConsentGiven,true);assert.equal(sent.data.desktopActive,true);assert.equal(wc.messages.some(m=>m.channel==='tinder:command'&&m.data.action==='pause'),false);await x.handlers['tinder:service']({sender:wc,senderFrame:wc.mainFrame},'generate',{});await assert.rejects(x.handlers['tinder:service']({sender:wc,senderFrame:wc.mainFrame},'save',{}),/Untrusted/);});
+test('platform switching preserves Tinder consent and running controls',async()=>{
+ const x=await setup();await x.call('openTinder');const view=x.views[0],wc=view.webContents;
+ assert.equal(Object.hasOwn(view,'bounds'),false,'desktop bounds remain owned by the renderer');
+ assert.equal(view.visible,false);
+ await x.call('bounds',{x:50,y:60,width:400,height:500,visible:true});
+ assert.deepEqual({...view.bounds},{x:50,y:60,width:400,height:500});assert.equal(view.visible,true);
+ await x.call('platform',{platform:'hinge'});assert.equal(view.visible,false);
+ const sent=wc.messages.findLast(m=>m.channel==='tinder:settings');
+ assert.equal(sent.data.sidebarConsentGiven,true);assert.equal(sent.data.desktopActive,true);
+ assert.equal(wc.messages.some(m=>m.channel==='tinder:command'&&m.data.action==='pause'),false);
+ await x.call('platform',{platform:'tinder'});assert.equal(view.visible,true);
+ await x.call('bounds',{x:0,y:0,width:0,height:0,visible:false});assert.equal(view.visible,false);
+ assert.deepEqual({...view.bounds},{x:0,y:0,width:0,height:0});
+ await x.handlers['tinder:service']({sender:wc,senderFrame:wc.mainFrame},'generate',{});
+ await assert.rejects(x.handlers['tinder:service']({sender:wc,senderFrame:wc.mainFrame},'save',{}),/Untrusted/);
+});
 test('only an explicit location approval grants exact Tinder main-frame geolocation',async()=>{const x=await setup();await x.call('openTinder');const wc=x.views[0].webContents;const permission=(kind,details={isMainFrame:true,requestingUrl:'https://tinder.com/app/recs'})=>new Promise(resolve=>wc.permissionRequest(wc,kind,resolve,details));assert.equal(await permission('geolocation'),false);x.allow();assert.equal(await permission('geolocation'),true);assert.equal(await permission('camera'),false);assert.equal(await permission('geolocation',{isMainFrame:false,requestingUrl:'https://tinder.com'}),false);assert.equal(await permission('geolocation',{isMainFrame:true,requestingUrl:'https://evil.test'}),false);assert.equal(wc.permissionCheck(wc,'geolocation','https://tinder.com',{isMainFrame:true}),true);assert.equal(wc.permissionCheck(wc,'geolocation','https://evil.test',{isMainFrame:true}),false);});
 
 test('reopening a Mac window resets main platform to the new renderer default',async()=>{const x=await setup();await x.call('platform',{platform:'hinge'});x.windows[0].emit('closed');x.app.emit('activate');for(let i=0;i<4;i++)await new Promise(r=>setImmediate(r));const wc=x.windows.at(-1).webContents;const event={sender:wc,senderFrame:wc.mainFrame};await x.handlers['desktop:request'](event,'openTinder');const remote=x.views.at(-1).webContents;const state=await x.handlers['tinder:service']({sender:remote,senderFrame:remote.mainFrame},'load');assert.equal(state.desktopActive,true);});
@@ -281,8 +296,27 @@ test('host Pause durably revokes a Tinder writer before dispatch and saved runs 
  };
  await x.webCall('page',{action:'pause'});assert.equal(controlled,true);
  await assert.rejects(call(event,'write',{documentId:owner.documentId,revision:1,kind:'state',checkpoint:durableRun()}),/revision|changed/i);
+ const checkpointFile=path.join(web.folder,'sessions','tinder.json'),savedBytes=fs.readFileSync(checkpointFile,'utf8');
+ let onPresence;web.startServer=async options=>{onPresence=options.onPresence};
  const next=await setup(undefined,{}, {},web);assert.equal(next.views.length,1);
- const nextWC=next.views[0].webContents;
+ const view=next.views[0],nextWC=view.webContents;
+ assert.equal(Object.hasOwn(view,'bounds'),true,'restored web Tinder needs host bounds before any client request');
+ assert.deepEqual({...view.bounds},{x:0,y:0,width:600,height:780});
+ assert.equal(view.boundsAtURL,'','host bounds must precede the first Tinder load');
+ assert.equal(view.visible,true,'web Tinder must render before any client connects');
+ onPresence(false);await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(view.visible,true);
+ assert.deepEqual({...view.bounds},{x:0,y:0,width:600,height:780});
+ assert.equal(nextWC.messages.findLast(message=>message.channel==='tinder:settings').data.desktopVisible,false);
+ await next.webCall('platform',{platform:'bumble'});
+ assert.equal(view.visible,true);
+ assert.equal((await next.webCall('page',{action:'context'})).connected,false,'rendering must not change the selected platform');
+ await next.webCall('bounds',{x:0,y:0,width:0,height:0,visible:false});
+ assert.equal(view.visible,true,'hidden client panes must not hide the web host renderer');
+ assert.deepEqual({...view.bounds},{x:0,y:0,width:600,height:780});
+ assert.equal(nextWC.messages.findLast(message=>message.channel==='tinder:settings').data.desktopVisible,false);
+ assert.equal(nextWC.messages.some(message=>message.channel==='tinder:command'),false);
+ assert.equal(fs.readFileSync(checkpointFile,'utf8'),savedBytes);
  const restored=await next.handlers['tinder:checkpoint']({sender:nextWC,senderFrame:nextWC.mainFrame},'attach');
  assert.equal(restored.checkpoint.intent,'paused');assert.equal(restored.checkpoint.session.runId,'a'.repeat(32));
 });
