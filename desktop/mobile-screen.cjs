@@ -126,7 +126,7 @@ function nativePollWheels(visible,owner,display,kids,behindDiscover) {
   const backdrop=backdrops[0],group=groups[0],g=bounds(group);
   if(!inside(g,panel)||!(order(backdrop)<order(group))||
      (headings.length&&(!inside(bounds(headings[0]),panel)||!(order(backdrop)<order(headings[0])))))continue;
-  const rows=kids(group),labels=[],landmarks=[];
+  const rows=kids(group),labels=[],landmarks=[],wholeGlyphs=[],clippedGlyphs=[];
   if(rows.length<2||rows.length>4)continue;
   let previous=null,valid=true;
   for(const row of rows){
@@ -139,13 +139,28 @@ function nativePollWheels(visible,owner,display,kids,behindDiscover) {
    const decorations=children.filter(n=>blank(n)&&!kids(n).length).sort((a,b)=>(bounds(a)?.x??0)-(bounds(b)?.x??0));
    const text=decorations[0]&&bounds(decorations[0]),glyph=decorations[1]&&bounds(decorations[1]);
    if(names.length!==1||buttons.length!==1||decorations.length!==2||!inside(text,b)||!inside(glyph,b)||
-      glyph.width!==glyph.height||text.x+text.width+12>glyph.x||labels.includes(label(names[0]))){valid=false;break}
+      text.x+text.width+12>glyph.x||labels.includes(label(names[0]))){valid=false;break}
+   if(glyph.width!==glyph.height){
+    const top=b.y===viewport.y&&glyph.y===viewport.y;
+    const bottom=b.y+b.height===viewport.y+viewport.height&&glyph.y+glyph.height===viewport.y+viewport.height;
+    if(glyph.height>=glyph.width||top===bottom){valid=false;break}
+    clippedGlyphs.push({row:b,glyph,top});
+   }
    labels.push(label(names[0]));previous=b;
    // A row clipped at the viewport edge can resize during motion; never use it as a landmark.
-   if(fullyVisible(names[0])&&b.y>viewport.y&&b.y+b.height<viewport.y+viewport.height)
+   if(fullyVisible(names[0])&&b.y>viewport.y&&b.y+b.height<viewport.y+viewport.height){
     landmarks.push({key:hash(['discover-native-option',label(names[0])]),...b});
+    wholeGlyphs.push({row:b,glyph});
+   }
   }
   if(!valid||landmarks.length<2)continue;
+  // A native glyph can be vertically cut by the viewport. Its two intact peers
+  // must prove the same square size, horizontal position and retained row margin.
+  // The clipped row supplies no motion evidence and no input target.
+  if(clippedGlyphs.some(({row,glyph,top})=>wholeGlyphs.some(peer=>
+   glyph.width!==peer.glyph.width||glyph.x!==peer.glyph.x||row.height>=peer.row.height||
+   (top?row.y+row.height-glyph.y-glyph.height!==peer.row.y+peer.row.height-peer.glyph.y-peer.glyph.height:
+        glyph.y-row.y!==peer.glyph.y-peer.row.y))))continue;
   const margin=12,x=Math.floor((panel.x+g.x)/2);
   if(x-margin<=panel.x||x+margin>=g.x||x<display.x+24||x>display.x+display.width-24)continue;
   const lineage=[];for(let n=backdrop;n?.tag==='node';n=n.parent)lineage.push(n);
