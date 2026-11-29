@@ -141,6 +141,23 @@ function peopleWheel(nodes,context,h){
      !same(inner,b(decoration))||!same(inner,b(content)))return false;
   return fields.every(n=>{const box=b(n);return box?contains(inner,box):n.a.bounds==='[0,0][0,0]';})?{linked:links.size>0}:null;
  };
+ // Unfamiliar passive native sections are opaque: their content supplies no
+ // identity, controls or wheel surface. Only an external blank gap may be used.
+ const opaqueSection=row=>{
+  if(!/^com\.bumble\.app:id\/encountersGridItem_[A-Za-z0-9_]+$/.test(row.a['resource-id']||''))return false;
+  const parts=branch(row),outer=children(row)[0],host=b(row),frame=outer&&b(outer);
+  if(children(row).length!==1||outer.a.class!==view||!frame||frame.x!==host.x||frame.width!==host.width||
+     host.y!==Math.max(frame.y,viewport.y)||bottom(host)!==Math.min(bottom(frame),bottom(viewport)))return false;
+  const clipped=host.height<frame.height;
+  return parts.every(n=>{
+   if(!n.enabled||n.a.enabled!=='true'||n.a.hint||(n!==row&&n.a['resource-id'])||
+      (n!==row&&![view,'android.widget.TextView'].includes(n.a.class))||
+      ['clickable','focusable','scrollable'].some(k=>n.a[k]!=='false')||n.a.focused==='true'||n.a.selected==='true')return false;
+   const box=b(n);
+   if(!box)return clipped&&n.a.bounds==='[0,0][0,0]'&&branch(n).every(child=>child.a.bounds==='[0,0][0,0]');
+   return n===row||n===outer||box.x>=host.x&&right(box)<=right(host)&&contains(b(n.parent),box);
+  });
+ };
  // These native roles are never navigation targets or exposed action controls.
  // Recognize the observed Block/Report row only to exclude its entire surface.
  const reportRow=row=>{
@@ -164,7 +181,7 @@ function peopleWheel(nodes,context,h){
    ['clickable','focusable','scrollable'].every(k=>n.a[k]==='false')&&n.a.focused!=='true'&&n.a.selected!=='true');
  };
  if(!rows.length)return null;
- const gaps=[],protectedBoxes=[];let edge=viewport.y,linkedDetails=false;
+ const gaps=[],protectedBoxes=[];let edge=viewport.y,externalGapOnly=false;
  for(const row of rows){
   const box=b(row),resource=row.a['resource-id']||'',parts=branch(row);
   if(row.a.class!=='androidx.compose.ui.platform.ComposeView'||row.a.clickable!=='false'||!row.enabled||
@@ -188,10 +205,13 @@ function peopleWheel(nodes,context,h){
    }))return null;
    if(box.height>=16&&fullyVisible(row))gaps.push({x:Math.round(box.x+box.width/2),y:Math.round(box.y+box.height/2)});
   }else if(resource===reportId){if(!reportRow(row))return null;}
-  else if(resource&&!known.has(resource)&&!detail)return null;
+  else if(resource&&!known.has(resource)&&!detail){
+   if(!opaqueSection(row))return null;
+   externalGapOnly=true;protectedBoxes.push(box);
+  }
   // A detail link is never a navigation target. Its entire row is protected,
   // and this layout requires an independently verified blank gap elsewhere.
-  if(detail?.linked){linkedDetails=true;protectedBoxes.push(box);}
+  if(detail?.linked){externalGapOnly=true;protectedBoxes.push(box);}
   if(resource===id('encountersGridItem_votingContainer')||resource===reportId)protectedBoxes.push(box);
   for(const n of parts){
    if(n.a.class==='android.widget.Button'||/super.?swipe|compliment|^(?:Like|Not for me|Pass|Send message)$/i.test(label(n))){
@@ -208,10 +228,10 @@ function peopleWheel(nodes,context,h){
  gaps.sort((a,c)=>Math.abs(a.y-viewport.y-viewport.height/2)-Math.abs(c.y-viewport.y-viewport.height/2));
  if(surface){
   if(!contains(viewport,surface))return null;
-  candidates=linkedDetails?gaps.filter(p=>p.x>surface.x&&p.x<right(surface)&&p.y>surface.y&&p.y<bottom(surface)):
+  candidates=externalGapOnly?gaps.filter(p=>p.x>surface.x&&p.x<right(surface)&&p.y>surface.y&&p.y<bottom(surface)):
    [{x:Math.round(surface.x+surface.width/2),y:Math.round(surface.y+surface.height/2)}];
  }else{
-  candidates=linkedDetails?gaps:[...gaps,...[.5,.35,.65,.2,.8].flatMap(y=>[.5,.2,.8].map(x=>({x:Math.round(viewport.x+viewport.width*x),y:Math.round(viewport.y+viewport.height*y)})))];
+  candidates=externalGapOnly?gaps:[...gaps,...[.5,.35,.65,.2,.8].flatMap(y=>[.5,.2,.8].map(x=>({x:Math.round(viewport.x+viewport.width*x),y:Math.round(viewport.y+viewport.height*y)})))];
  }
  const point=candidates.find(safe);if(!point)return null;
  return {bumbleWheelPoint:point,bumbleWheelKey:hash(['bumble-people-wheel',b(main),b(stack),viewport,top.order,
