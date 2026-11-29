@@ -28,6 +28,7 @@ test('local OCR uses only a static hidden PowerShell script, bounded PNG temp, a
 test('Linux OCR reads a private crop with local English Tesseract and removes it', async t => {
  const tempRoot = sandbox(t);
  const controller = new AbortController();
+ const inheritedEnvironment = {...process.env};
  const text = await readPngText(png, {
   platform: 'linux', tempRoot, signal: controller.signal, timeoutMs: 2000,
   execFile: fakeExec(({file, args, settings, callback}) => {
@@ -38,6 +39,9 @@ test('Linux OCR reads a private crop with local English Tesseract and removes it
    assert.equal(settings.shell, false);
    assert.equal(settings.signal, controller.signal);
    assert.equal(settings.timeout, 2000);
+   assert.equal(settings.env?.OMP_THREAD_LIMIT, '1');
+   assert.ok(Object.entries(inheritedEnvironment).every(([key,value]) => key === 'OMP_THREAD_LIMIT' || settings.env[key] === value));
+   assert.ok(Object.entries(inheritedEnvironment).every(([key,value]) => process.env[key] === value));
    assert.ok(settings.maxBuffer > 0 && settings.maxBuffer <= 65536);
    assert.equal(path.dirname(path.dirname(crop)), tempRoot);
    assert.deepEqual(fs.readFileSync(crop), png);

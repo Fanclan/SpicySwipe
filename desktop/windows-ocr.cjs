@@ -32,8 +32,11 @@ async function readPngText(png, { signal, timeoutMs = 10000, platform = process.
     const args = windows
       ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname.replace(/([\\/])app\.asar(?=[\\/]|$)/, '$1app.asar.unpacked'), 'windows-ocr.ps1'), '-ImagePath', imagePath]
       : [imagePath, 'stdout', '-l', 'eng', '--psm', '6'];
+    // Small comment crops stall under CPU contention when Tesseract starts OpenMP workers.
+    // Limit only this child; retain the timeout and all comment verification checks.
+    const environment = windows ? {} : { env: {...process.env, OMP_THREAD_LIMIT: '1'} };
     const stdout = await new Promise((resolve, reject) => {
-      execFile(executable, args, { shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 65536, encoding: 'utf8', signal }, (error, output) => {
+      execFile(executable, args, { shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 65536, encoding: 'utf8', signal, ...environment }, (error, output) => {
         if (signal?.aborted || error?.name === 'AbortError') reject(failure('Local OCR was canceled.', 'OCR_ABORTED'));
         else if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') reject(failure('Local OCR output exceeded its size limit.', 'OCR_RESULT'));
         else if (error?.killed || error?.code === 'ETIMEDOUT') reject(failure('Local OCR timed out.', 'OCR_TIMEOUT'));
