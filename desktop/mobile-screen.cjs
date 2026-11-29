@@ -130,12 +130,20 @@ function nativePollWheels(visible,owner,display,kids,behindDiscover) {
   if(rows.length<2||rows.length>4)continue;
   let previous=null,valid=true;
   for(const row of rows){
-   const b=bounds(row),children=kids(row);
+   const raw=bounds(row),children=kids(row);
+   let b=raw;
+   // Compose can retain the raw top of a row inside the original card while
+   // clipping all four children to the shared viewport/body/group boundary.
+   // Accept only that visible intersection; never extend a row beyond its card.
+   if(raw&&raw.y<g.y&&g.y===viewport.y&&panel.y===viewport.y&&inside(raw,outer)&&raw.y+raw.height>g.y)
+    b={...raw,y:g.y,height:raw.y+raw.height-g.y};
    if(row.a.class!=='android.view.View'||!row.enabled||row.a.clickable!=='true'||row.a.focusable!=='true'||
       ['scrollable','long-clickable','focused','checkable','checked','selected','password'].some(k=>row.a[k]==='true')||
       !b||!inside(b,g)||b.x!==g.x||b.width!==g.width||(previous&&b.y<previous.y+previous.height+12)||children.length!==4){valid=false;break}
-   const names=children.filter(n=>view(n)&&!kids(n).length&&/^Option: .+/.test(label(n))&&!clean(n.a.text)&&same(n,row));
-   const buttons=children.filter(n=>n.a.class==='android.widget.Button'&&passive(n)&&!label(n)&&!kids(n).length&&same(n,row));
+   const rowBox=b===raw?row.a.bounds:`[${b.x},${b.y}][${b.x+b.width},${b.y+b.height}]`;
+   const sameRow=n=>Boolean(bounds(n))&&n.a.bounds===rowBox;
+   const names=children.filter(n=>view(n)&&!kids(n).length&&/^Option: .+/.test(label(n))&&!clean(n.a.text)&&sameRow(n));
+   const buttons=children.filter(n=>n.a.class==='android.widget.Button'&&passive(n)&&!label(n)&&!kids(n).length&&sameRow(n));
    const decorations=children.filter(n=>blank(n)&&!kids(n).length).sort((a,b)=>(bounds(a)?.x??0)-(bounds(b)?.x??0));
    const text=decorations[0]&&bounds(decorations[0]),glyph=decorations[1]&&bounds(decorations[1]);
    if(names.length!==1||buttons.length!==1||decorations.length!==2||!inside(text,b)||!inside(glyph,b)||
@@ -181,9 +189,63 @@ function nativePollWheels(visible,owner,display,kids,behindDiscover) {
  }
  return results;
 }
+// A native voice card can bridge a poll exit without playing audio. Only its
+// passive heading is a wheel target; full native control boxes measure motion.
+function nativeVoiceWheel(visible,owner,display,kids,behindDiscover){
+ const viewport=bounds(owner),forbidden=['long-clickable','scrollable','focused','checkable','checked','selected','password','editable','context-clickable'];
+ const cleanNode=n=>n?.enabled&&n.visible&&!clean(n.a['resource-id'])&&!clean(n.a.hint)&&!clean(n.a.text)&&
+  !forbidden.some(k=>n.a[k]==='true');
+ const passive=n=>cleanNode(n)&&n.a.clickable==='false'&&n.a.focusable!=='true';
+ const blank=n=>n?.a.class==='android.view.View'&&passive(n)&&!label(n);
+ const button=(n,text)=>cleanNode(n)&&n.a.class==='android.widget.Button'&&n.a.clickable==='true'&&
+  n.a.focusable==='true'&&label(n)===text&&!kids(n).length;
+ const inside=(a,b)=>a&&b&&a.x>=b.x&&a.y>=b.y&&a.x+a.width<=b.x+b.width&&a.y+a.height<=b.y+b.height;
+ const same=(a,b)=>Boolean(bounds(a)&&bounds(b)&&a.a.bounds===b.a.bounds);
+ const order=n=>/^\d{1,5}$/.test(n?.a['drawing-order']||'')?Number(n.a['drawing-order']):NaN;
+ const headings=visible.filter(n=>/^Voice Prompt: .+/.test(label(n)));
+ const plays=visible.filter(n=>label(n)==='Play Voice Prompt'),likes=visible.filter(n=>label(n)==='Like voice prompt');
+ if(headings.length!==1||plays.length!==1||likes.length!==1)return null;
+ const [heading]=headings,[play]=plays,[like]=likes,body=heading.parent,card=body?.parent;
+ const panel=body&&bounds(body),h=bounds(heading),p=bounds(play),l=bounds(like);
+ if(!blank(card)||card.parent!==owner||kids(card).length!==1||!blank(body)||!same(card,body)||!fullyVisible(body)||
+    heading.a.class!=='android.view.View'||!passive(heading)||kids(heading).length||!fullyVisible(heading)||
+    !button(play,'Play Voice Prompt')||play.parent!==body||!fullyVisible(play)||
+    !button(like,'Like voice prompt')||!fullyVisible(like)||!inside(h,panel)||!inside(p,panel)||
+    p.width!==p.height||h.width<26||h.height<26||h.y+h.height+12>p.y)return null;
+ const parts=kids(body),inner=like.parent,wrapper=inner?.parent,w=wrapper&&bounds(wrapper);
+ const backdrops=parts.filter(n=>blank(n)&&!kids(n).length&&same(n,body));
+ if(parts.length!==4||backdrops.length!==1||!parts.includes(play)||!parts.includes(wrapper)||
+    !blank(wrapper)||!blank(inner)||!same(wrapper,inner)||kids(wrapper).length!==1||kids(inner).length!==1||
+    !inside(w,panel)||!inside(l,w)||l.width!==p.width||p.y+p.height+12>w.y||
+    w.x+w.width!==panel.x+panel.width||w.y+w.height!==panel.y+panel.height||
+    !(order(backdrops[0])<order(heading)&&order(heading)<order(play)&&order(play)<order(wrapper)))return null;
+ const inset=(w.width-l.width)/2,clipped=w.height<w.width;
+ if(!Number.isInteger(inset)||inset<=0||l.x!==w.x+inset||l.y!==w.y+inset||
+    (clipped?(panel.y+panel.height!==viewport.y+viewport.height||l.y+l.height!==viewport.y+viewport.height||l.height>=l.width):
+     (w.height!==w.width||l.height!==l.width||w.y+w.height-l.y-l.height!==inset)))return null;
+ const point={x:Math.floor(h.x+h.width/2),y:Math.floor(h.y+h.height/2)},margin=12,lineage=[];
+ for(let n=heading;n?.tag==='node';n=n.parent)lineage.push(n);
+ if(point.x-margin<=h.x||point.x+margin>=h.x+h.width||point.y-margin<=h.y||point.y+margin>=h.y+h.height||
+    point.x<display.x+24||point.x>display.x+display.width-24||
+    point.y<display.y+display.height*.1+margin||point.y>=display.y+display.height*.9-margin)return null;
+ if(visible.some(n=>{
+  const b=bounds(n);if(!b)return true;
+  if(point.x+margin<b.x||point.x-margin>=b.x+b.width||point.y+margin<b.y||point.y-margin>=b.y+b.height)return false;
+  if(lineage.includes(n)||n===backdrops[0])return false;
+  const [child]=kids(n);
+  return !behindDiscover(n,b)&&!(kids(n).length===1&&behindDiscover(child,bounds(child)));
+ }))return null;
+ const landmarks=[];
+ for(const [role,n]of [['heading',heading],['play',play],...(!clipped?[['like',like]]:[])]){
+  const b=bounds(n);
+  if(b.y>viewport.y&&b.y+b.height<viewport.y+viewport.height)
+   landmarks.push({key:hash(['discover-native-voice',label(heading),role]),...b});
+ }
+ return landmarks.length>=2?{point,landmarks}:null;
+}
 // A wheel scroll has no touch path. Verified passive native text or a poll gutter
 // supplies its hit point; two independent landmarks allow verification of motion.
-function staticWheelFrame(visible,owner,display,discover,kids,backdrops,measurementOnly,behindDiscover,polls=[]) {
+function staticWheelFrame(visible,owner,display,discover,kids,backdrops,measurementOnly,behindDiscover,polls=[],voice=null) {
  const viewport=bounds(owner), skips=visible.filter(n=>/^Skip .+/.test(label(n)));
  if (skips.length!==1 || skips[0].a.class!=='android.widget.Button' || !skips[0].enabled ||
      skips[0].a.clickable!=='true' || !fullyVisible(skips[0])) return null;
@@ -197,10 +259,10 @@ function staticWheelFrame(visible,owner,display,discover,kids,backdrops,measurem
   /(?:Button|EditText|Picker|SeekBar|Spinner|Switch|TabWidget|WebView)$/.test(n.a.class || '');
  if (path(owner).some(n=>interactive(n,n===owner))) return null;
  const texts=visible.filter(n=>n.a.class==='android.widget.TextView' && label(n) && path(n).includes(owner));
- if ((!texts.length&&!polls.length) || texts.length>64 || polls.length>1) return null;
+ if ((!texts.length&&!polls.length&&!voice) || texts.length>64 || polls.length>1) return null;
  const keyFor=n=>hash(['discover-text',n.a['resource-id'] || '',label(n)]);
- const keys=texts.map(keyFor), landmarks=polls.flatMap(poll=>poll.landmarks);
- let point=polls[0]?.point||null;
+ const keys=texts.map(keyFor), landmarks=[...polls.flatMap(poll=>poll.landmarks),...(voice?.landmarks||[])];
+ let point=polls[0]?.point||voice?.point||null;
  for (const [i,n] of texts.entries()) {
   const lineage=path(n), depth=lineage.indexOf(owner), b=bounds(n), measured=measurementOnly.get(n);
   if (keys.indexOf(keys[i])!==keys.lastIndexOf(keys[i]) || /^(?:(?:elapsed|remaining) time:|\d{1,2}:\d{2}(?::\d{2})?$)/i.test(label(n)) ||
@@ -386,7 +448,8 @@ function alternateScrollSurface(visible,owner,display,mediaSurface,geometry) {
   if (!blocked) candidates.push({bounds:{x,y:top,width,height:bottom-top},clipped:!sameBox(card,body)});
  }
  const polls=nativePollWheels(visible,owner,display,kids,behindDiscover);
- const wheel=staticWheelFrame(visible,owner,display,geometry.discover,kids,headingBackdrops,measurementOnly,behindDiscover,polls);
+ const voice=nativeVoiceWheel(visible,owner,display,kids,behindDiscover);
+ const wheel=staticWheelFrame(visible,owner,display,geometry.discover,kids,headingBackdrops,measurementOnly,behindDiscover,polls,voice);
  if (wheel) {geometry.wheelPoint=wheel.point;geometry.scrollFrame=wheel.frame;}
  if (mediaSurface) return mediaSurface;
  if (candidates.length!==1) return null;
