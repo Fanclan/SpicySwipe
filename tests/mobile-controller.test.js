@@ -1553,22 +1553,122 @@ test('a changed or canceled automatic Bumble card cannot reach the first footer 
  }
 });
 
+const wheelBumbleCard=(fields={})=>bumble({actionStrategy:'footer',bumbleWheelKey:'a'.repeat(64),bumbleWheelPoint:{x:360,y:652},...fields});
+async function managedBumbleWheel(initial,move=()=>{}){
+ const events=[],x=setup(initial,{platform:'bumble',isManagedPhone:b=>b?.avd==='assigned'});
+ const phone={serial:x.android.serial,avd:'assigned'};
+ x.android.deviceIdentity=async()=>({...phone});
+ const hierarchy=x.android.hierarchy;
+ x.android.hierarchy=async()=>{const h=await hierarchy();events.push('read:'+h.xml.screenKey);return {...h,foreground:'com.bumble.app'}};
+ x.android.scrollProfile=async()=>{x.calls.push('forbidden-touch');assert.fail('Managed native People navigation must never inject a touch gesture')};
+ x.android.wheelBumbleProfile=async(point,valid,direction,amount)=>{assert.equal(valid(),true);events.push({point,direction,amount});await move(x)};
+ await x.c.request('config',{scrollMin:0,scrollMax:0,swipe:{maxSwipes:1000,sessionMinutes:null,likeRatio:1}});
+ x.c.binding=phone;Object.assign(x.c.session,{status:'running',runId:'wheel-run',count:29,endsAt:null,config:x.c.config.swipe});
+ x.c.reservedCount=29;x.c.verificationProgress={runId:'wheel-run',count:29};
+ return {...x,events};
+}
+test('managed Bumble photo-only footer search uses non-tapping wheels and keeps the ordinary Like proof',async()=>{
+ const main=wheelBumbleCard({screenKey:'main'}),deep=wheelBumbleCard({screenKey:'deep',identity:null,name:'',photos:[],controls:{}});
+ const footer=wheelBumbleCard({screenKey:'footer',identity:null,name:'',photos:[],controls:{profileLike:control('Like'),profilePass:control('Not for me')}});
+ let moves=0,commits=0;const x=await managedBumbleWheel(main,y=>y.set(++moves===1?deep:footer));
+ x.android.tapControl=async(bounds,valid)=>{assert.equal(valid(),true);assert.deepEqual(bounds,control('Like').bounds);x.events.push('like');x.set(bumble({name:'Next',identity:'next',screenKey:'next'}))};
+ await x.c.act('like',x.c.token(),()=>true,()=>commits++);
+ assert.equal(moves,2);assert.deepEqual(x.events.filter(e=>typeof e==='object').map(e=>[e.direction,e.amount]),[['up',4],['up',4]]);
+ assert.equal(commits,1);assert.equal(x.c.reservedCount,30);assert.equal(x.c.lastAction,null);assert.equal(x.c.verificationProgress.count,30);
+ const at=x.events.indexOf('like');assert.equal(x.events[at-1],'read:footer');
+});
+test('managed Bumble review returns to main and optionally descends using only owned wheel navigation',async()=>{
+ const main=wheelBumbleCard({screenKey:'main'}),deep=wheelBumbleCard({screenKey:'deep',identity:null,name:'',photos:[],controls:{}});
+ let moves=0;const x=await managedBumbleWheel(deep,y=>y.set(++moves===1?main:deep));
+ x.c.config.scrollMin=x.c.config.scrollMax=1;
+ const reviewed=await x.c.reviewBumble(x.c.token(),async()=>true);
+ assert.equal(reviewed.identity,main.identity);assert.equal(reviewed.reviewEndpoint.identity,null);
+ assert.deepEqual(x.events.filter(e=>typeof e==='object').map(e=>e.direction),['down','up']);
+ assert.equal(x.c.session.count,29);assert.equal(x.c.reservedCount,29);assert.equal(x.c.lastAction,null);
+});
+test('managed Bumble cannot fall back to touch when native layout classification is missing or disappears during review',async()=>{
+ for(const afterFirst of [false,true]){
+  const deep=wheelBumbleCard({screenKey:'deep',identity:null,name:'',photos:[],controls:{}}),legacy={...deep,actionStrategy:undefined};
+  let moves=0;const x=await managedBumbleWheel(afterFirst?deep:legacy,y=>{moves++;y.set(legacy)});
+  await assert.rejects(x.c.reviewBumble(x.c.token(),async()=>true),/wheel surface/);
+  assert.equal(moves,afterFirst?1:0);assert.ok(!x.calls.includes('forbidden-touch'));
+  assert.equal(x.c.reservedCount,29);assert.equal(x.c.lastAction,null);
+ }
+});
+test('managed Bumble unchanged navigation is bounded and uncertain wheel acknowledgements require fresh ownership before retry',async()=>{
+ const main=wheelBumbleCard({screenKey:'main'});let moves=0;const x=await managedBumbleWheel(main,()=>moves++);
+ await assert.rejects(x.c.act('like',x.c.token()),/review limit/);assert.equal(moves,24);
+ assert.equal(x.c.session.count,29);assert.equal(x.c.reservedCount,29);assert.equal(x.c.verificationProgress.count,29);assert.equal(x.c.lastAction,null);
+ let attempts=0;const y=await managedBumbleWheel(main,()=>{attempts++;throw Object.assign(Error('lost acknowledgement'),{code:'ANDROID_COMMAND_TIMEOUT'})});
+ await assert.rejects(y.c.act('like',y.c.token()),/lost acknowledgement/);
+ const inputs=y.events.length;
+ y.set(wheelBumbleCard({kind:'blocked',screenKey:'viewer',identity:null,controls:{},bumbleWheelKey:undefined,bumbleWheelPoint:undefined}));
+ await assert.rejects(y.c.act('like',y.c.token()));
+ assert.equal(attempts,1);assert.ok(y.events.slice(inputs).some(e=>typeof e==='string'&&e.startsWith('read:')));
+ assert.equal(y.c.reservedCount,29);assert.equal(y.c.lastAction,null);
+});
+test('managed Bumble wheel refuses missing or changed navigation scope and interrupted ownership without touch fallback',async()=>{
+ for(const mode of ['missing','key','point','device','cancel','composer','draft','changed-person']){
+  const main=wheelBumbleCard({screenKey:'main'});let moves=0;
+  const x=await managedBumbleWheel(main,y=>{moves++;y.set(wheelBumbleCard({screenKey:'footer',name:'Other',identity:'other',controls:{profileLike:control('Like')}}))});
+  if(mode==='missing')x.set({...main,bumbleWheelPoint:undefined});
+  if(mode==='draft')x.c.draft={text:'draft'};
+  if(mode==='composer')x.set({...main,controls:{...main.controls,composer:control('message')}});
+  const hierarchy=x.android.hierarchy;let reads=0;
+  x.android.hierarchy=async()=>{const h=await hierarchy();if(++reads===2){
+   if(mode==='key')x.set({...main,bumbleWheelKey:'b'.repeat(64)});
+   if(mode==='point')x.set({...main,bumbleWheelPoint:{x:365,y:652}});
+   if(mode==='device')x.android.serial='emulator-2';if(mode==='cancel')x.c.invalidate('Stopped');
+  }return h};
+  await assert.rejects(x.c.act('like',x.c.token()));
+  assert.equal(moves,mode==='changed-person'?1:0,mode);assert.equal(x.c.reservedCount,29);assert.equal(x.c.lastAction,null);
+  assert.ok(!x.calls.includes('forbidden-touch'),mode);
+ }
+});
+test('managed Bumble covered footer uses one small wheel and retains its unobstructed endpoint requirement',async()=>{
+ const covered=wheelBumbleCard({screenKey:'covered',identity:null,name:'',photos:[],controls:{},footerScrollSurface:{x:465,y:320,width:122,height:200}});
+ for(const clear of [false,true]){
+  const x=await managedBumbleWheel(covered,y=>{if(clear)y.set(wheelBumbleCard({screenKey:'footer',identity:null,name:'',photos:[],controls:{profileLike:control('Like'),profilePass:control('Not for me')}}))});
+  const result=x.c.repositionBumbleFooter(covered,x.c.token());
+  if(clear)assert.ok((await result).controls.profileLike);else await assert.rejects(result,/still unavailable/);
+  assert.deepEqual(x.events.filter(e=>typeof e==='object').map(e=>[e.direction,e.amount]),[['up',1]]);
+  assert.equal(x.c.reservedCount,29);assert.equal(x.c.lastAction,null);
+ }
+});
+test('managed Bumble pending footer recovery wheels without another Like and needs two changed identity observations',async()=>{
+ const footer=wheelBumbleCard({screenKey:'footer',identity:null,name:'',photos:[],controls:{profileLike:control('Like')}});
+ for(const stable of [false,true]){
+  let moves=0;const next=wheelBumbleCard({screenKey:'next',identity:'next',name:'Next'});
+  const x=await managedBumbleWheel(footer,y=>{moves++;y.set(next)});
+  const guard=x.c.lastAction={kind:'like',identity:'original',name:'Original',issued:true,runId:'wheel-run',count:29,sessionEndsAt:null};
+  x.c.verificationProgress.count=28;x.c.nextFeedRefreshAt=Date.now()+300000;
+  const hierarchy=x.android.hierarchy;let seen=0;
+  x.android.hierarchy=async()=>{const h=await hierarchy();if(h.xml===next&&++seen===1&&!stable)x.set({...next,identity:'different'});return h};
+  assert.equal(await x.c.reconcilePending(guard,x.c.token(),()=>true),stable);
+  assert.equal(moves,1);assert.equal(x.c.lastAction,stable?null:guard);assert.equal(x.c.verificationProgress.count,stable?29:28);
+  assert.equal(x.c.session.count,29);assert.equal(x.c.reservedCount,29);
+  assert.deepEqual(x.events.filter(e=>typeof e==='object').map(e=>[e.direction,e.amount]),[['down',4]]);
+ }
+});
+
 async function oneBumbleFooter({managed=true,scrollProfile=true,scrollMax=0,browsePhotos=false,manual=false,interrupt}={}){
- const main=bumble({actionStrategy:'footer',screenKey:'main'});
- const footer=bumble({actionStrategy:'footer',screenKey:'footer',name:'',identity:null,photos:[],controls:{profileLike:control('Like')}});
+ const main=wheelBumbleCard({screenKey:'main'});
+ const footer=wheelBumbleCard({screenKey:'footer',name:'',identity:null,photos:[],controls:{profileLike:control('Like')}});
  const next=bumble({screenKey:'next',name:'Next',identity:'next'});
  const events=[];
+ const navigate=async()=>{
+  events.push('scroll');
+  if(interrupt==='pause')await x.c.request('pause');
+  if(interrupt==='device')x.android.serial='different-device';
+  x.set(interrupt==='card'?{...footer,name:'Different'}:footer);
+ };
  const x=setup(main,{platform:'bumble',random:()=>0,isManagedPhone:binding=>managed&&binding?.avd==='assigned',
   wait:async ms=>{events.push(ms)},tap:()=>{events.push('tap');x.set(next)},
-  scroll:async()=>{
-   events.push('scroll');
-   if(interrupt==='pause')await x.c.request('pause');
-   if(interrupt==='device')x.android.serial='different-device';
-   x.set(interrupt==='card'?{...footer,name:'Different'}:footer);
-  }});
+  scroll:navigate});
+ x.android.wheelBumbleProfile=async(point,valid,direction,amount)=>{assert.equal(valid(),true);x.calls.push({point,direction,amount});await navigate()};
  x.android.deviceIdentity=async()=>({serial:x.android.serial,avd:'assigned'});
  const hierarchy=x.android.hierarchy;
- x.android.hierarchy=async()=>{const sample=await hierarchy();events.push(sample.xml.screenKey);return sample};
+ x.android.hierarchy=async()=>{const sample=await hierarchy();events.push(sample.xml.screenKey);return {...sample,foreground:'com.bumble.app'}};
  await x.c.request('config',{scrollMin:0,scrollMax,swipe:{scrollProfile,browsePhotos,likeRatio:1,maxSwipes:1}});
  if(manual)await x.c.request('act',{kind:'like'});
  else{
@@ -1582,27 +1682,27 @@ async function oneBumbleFooter({managed=true,scrollProfile=true,scrollMax=0,brow
  return {events,moves:x.calls.filter(call=>call?.direction),count:x.c.session.count,pending:x.c.lastAction};
 }
 
-test('an unpaced managed Bumble session reads the footer immediately after the shorter vertical gesture',async()=>{
+test('an unpaced managed Bumble session reads the footer immediately after non-tapping wheel navigation',async()=>{
  for(const settings of [{scrollMax:0},{scrollProfile:false,scrollMax:2}]){
   const {events,moves,count}=await oneBumbleFooter(settings);
-  assert.deepEqual(moves,[{fraction:.65,direction:'up',duration:250}]);
+  assert.deepEqual(moves,[{point:{x:360,y:652},direction:'up',amount:4}]);
   assert.deepEqual(events.slice(events.indexOf('scroll'),events.indexOf('tap')+1),['scroll','footer','footer','tap']);
   assert.equal(count,1);
  }
 });
 
-test('custom, user-paced and manual Bumble footer navigation retain the normal gesture and settle wait',async()=>{
+test('custom Bumble navigation retains touch while paced and manual managed navigation retain their settle wait with wheels',async()=>{
  for(const settings of [{managed:false},{browsePhotos:true},{scrollMax:1},{manual:true}]){
   const {events,moves}=await oneBumbleFooter(settings);
-  assert.deepEqual(moves,[{fraction:.65,direction:'up',duration:400}]);
+  assert.deepEqual(moves,settings.managed===false?[{fraction:.65,direction:'up',duration:400}]:[{point:{x:360,y:652},direction:'up',amount:4}]);
   assert.deepEqual(events.slice(events.indexOf('scroll'),events.indexOf('tap')+1),['scroll',450,'footer','footer','tap']);
  }
 });
 
-test('a pause, different device or different profile during the managed Bumble footer gesture prevents a vote',async()=>{
+test('a pause, different device or different profile during the managed Bumble footer wheel prevents a vote',async()=>{
  for(const interrupt of ['pause','device','card']){
   const {events,moves,count,pending}=await oneBumbleFooter({interrupt});
-  assert.deepEqual(moves,[{fraction:.65,direction:'up',duration:250}]);
+  assert.deepEqual(moves,[{point:{x:360,y:652},direction:'up',amount:4}]);
   assert.ok(!events.includes('tap'));assert.equal(count,0);assert.equal(pending,null);
  }
 });

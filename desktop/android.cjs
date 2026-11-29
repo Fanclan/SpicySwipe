@@ -593,6 +593,23 @@ class Android {
     await this._guardedOn(serial, epoch, ['shell', 'input', 'mouse', 'scroll', String(point.x), String(point.y), '--axis', direction === 'backward' ? 'VSCROLL,1' : 'VSCROLL,-1'], valid);
   }
 
+  async wheelBumbleProfile(point, valid, direction, amount) {
+    const epoch=this.inputEpoch;
+    if(!point||!Number.isInteger(point.x)||!Number.isInteger(point.y))throw Error('Invalid Bumble wheel point.');
+    if(typeof valid!=='function')throw Error('A current Bumble profile validity check is required.');
+    if(!['up','down'].includes(direction)||!Number.isInteger(amount)||amount<1||amount>4)throw Error('Invalid Bumble wheel direction or amount.');
+    const serial=await this._selected();this._guard(serial,epoch,valid);
+    const {width,height}=await this._dimensions(serial);this._guard(serial,epoch,valid);
+    if(point.x<0||point.x>=width||point.y<height*.1||point.y>=height*.9)throw Error('Bumble wheel point is outside the safe display area.');
+    const windows=await this._guardedOn(serial,epoch,['shell','dumpsys','window'],valid);
+    if(!focusedHomeWindow(windows,normalizedComponent('com.bumble.app/.ui.main.AppMainActivity'))||
+       managedStartupWindow(windows,'com.bumble.app')?.kind!=='ready')
+      throw Object.assign(Error('The visible Bumble People activity no longer owns this input.'),{code:'ANDROID_FOREGROUND_UNAVAILABLE'});
+    // ACTION_SCROLL has no touch DOWN/UP, even if Android stalls while dispatching.
+    await this._guardedOn(serial,epoch,['shell','input','mouse','scroll',String(point.x),String(point.y),'--axis','VSCROLL,'+(direction==='up'?-amount:amount)],valid);
+    return {ok:true};
+  }
+
   async backBumblePhotoViewer(valid, reserve) {
     if(typeof valid!=='function'||typeof reserve!=='function')throw Error('A current viewer check and durable reservation are required.');
     const epoch=this.inputEpoch,serial=await this._selected();this._guard(serial,epoch,valid);

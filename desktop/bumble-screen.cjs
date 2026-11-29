@@ -41,6 +41,112 @@ const premiumBenefitOrder=new Map([
  ['Don’t forget to use your 2 Spotlights',1],['You have 2 new Spotlights to use',1],
  ['Don’t forget to use your 2 Compliments',2],['You have 2 new Compliments to use',2]
 ]);
+// A wheel is navigation only. Own the native People viewport independently of
+// identity, photo pixels and review landmarks; never reuse these fields to vote.
+function peopleWheel(nodes,context,h){
+ const {main,stack,root,list,entries,top,people,surface}=context;
+ const {bounds:b,fullyVisible,label,hash}=h,id=name=>'com.bumble.app:id/'+name;
+ const within=(n,parent)=>{for(let p=n;p;p=p.parent)if(p===parent)return true;return false;};
+ const children=n=>nodes.filter(child=>child.parent===n),branch=n=>nodes.filter(child=>within(child,n));
+ const one=(name,type)=>{const found=nodes.filter(n=>n.a['resource-id']===id(name));return found.length===1&&found[0].a.class===type?found[0]:null;};
+ const frame='android.widget.FrameLayout',view='android.view.View',group='android.view.ViewGroup';
+ const drawer=one('mainDrawer_drawerLayout','androidx.drawerlayout.widget.DrawerLayout');
+ const pager=one('mainApp_viewPager','androidx.viewpager.widget.ViewPager'),discovery=one('discovery_root',group);
+ const screen=one('discovery_screen_container',frame),encounters=one('encounters_root',frame);
+ const toolbar=one('navigationToolbar',group),filter=one('toolbar_filter_container',frame),backtrack=one('toolbar_backtrackContainer',frame);
+ const bar=one('mainApp_navigationTabBar',frame),left=one('mainApp_toolbar_leftEntryPoints','android.widget.LinearLayout');
+ if(![drawer,pager,discovery,screen,encounters,toolbar,filter,backtrack,bar,left].every(Boolean)||
+    one('mainApp_root',frame)!==main||one('encountersStackContainer',frame)!==stack||
+    main.parent!==drawer||pager.parent!==bar.parent||pager.parent?.parent!==main||pager.parent.a.class!==group||
+    discovery.parent?.parent!==pager||discovery.parent.a.class!==frame||screen.parent!==discovery||
+    encounters.parent!==screen||stack.parent!==encounters||[toolbar,filter,backtrack].some(n=>n.parent!==discovery)||
+    left.parent!==main||!within(people,bar)||list.parent!==root||list.a.class!=='androidx.recyclerview.widget.RecyclerView'||
+    list.a.scrollable!=='true'||!list.enabled||!fullyVisible(list))return null;
+ const viewport=b(list),mainBox=b(main),toolbarBox=b(toolbar),barBox=b(bar),display=b(nodes[0]);
+ const right=a=>a.x+a.width,bottom=a=>a.y+a.height;
+ const contains=(outer,inner)=>outer&&inner&&inner.x>=outer.x&&inner.y>=outer.y&&right(inner)<=right(outer)&&bottom(inner)<=bottom(outer);
+ const same=(a,c)=>a&&c&&['x','y','width','height'].every(k=>a[k]===c[k]);
+ if(!display||!mainBox||!toolbarBox||!barBox||viewport.width<96||viewport.height<120||
+    !contains(mainBox,viewport)||!same(b(root),viewport)||!contains(b(stack),viewport)||
+    toolbarBox.x!==mainBox.x||toolbarBox.width!==mainBox.width||bottom(toolbarBox)>viewport.y||
+    barBox.x!==mainBox.x||barBox.width!==mainBox.width||barBox.y<bottom(viewport)||!contains(mainBox,barBox))return null;
+ const owned=new Set(),addAncestors=n=>{for(let p=n;p?.tag==='node';p=p.parent)owned.add(p);};
+ for(const n of [list,toolbar,filter,backtrack,bar,left])addAncestors(n);
+ // The queued card is a lower native stack child, not another foreground hit
+ // target. Any other stack layer must be the already-verified empty underlay.
+ const layers=children(stack);
+ if(nodes.filter(n=>n.a['resource-id']===id('profile_root_container')).length!==entries.length||
+    nodes.filter(n=>n.a['resource-id']===id('encountersGridProfile_list')).length!==entries.length)return null;
+ for(const layer of layers){
+  const entry=entries.find(e=>e.layer===layer),order=Number(layer.a['drawing-order']);
+  if(!entry&&!(surface&&Number.isInteger(order)&&order>0&&order<top.order))return null;
+  if(entry){
+   const lists=branch(entry.root).filter(n=>n.a['resource-id']===id('encountersGridProfile_list'));
+   if(layer.a.class!==frame||entry.root.a.class!==frame||lists.length!==1||lists[0].parent!==entry.root||
+      lists[0].a.class!=='androidx.recyclerview.widget.RecyclerView')return null;
+   for(let n=entry.root;n!==stack;n=n.parent){
+    if(!n||n.a.class!==frame||n.a.clickable!=='false'||!n.enabled||!fullyVisible(n)||children(n).length!==1)return null;
+   }
+  }
+  branch(layer).forEach(n=>owned.add(n));
+ }
+ for(const host of [toolbar,filter,backtrack,bar,left]){
+  const box=b(host);
+  if(!box||!host.enabled||!fullyVisible(host)||host!==bar&&bottom(box)>viewport.y)return null;
+  for(const n of branch(host)){if(!contains(box,b(n))||!n.enabled||!n.visible)return null;owned.add(n);}
+ }
+ const placeholders=nodes.filter(n=>n.a['resource-id']===id('mainApp_navigationTabBar_spotlight_placeholder'));
+ if(placeholders.length>1)return null;
+ for(const n of placeholders){if(n.parent!==bar.parent||n.a.class!==view||n.a.clickable!=='false'||!contains(barBox,b(n)))return null;owned.add(n);}
+ for(const n of nodes){
+  if(!owned.has(n)||n.a.package!=='com.bumble.app'||n.a['visible-to-user']==='false'||
+     /(?:Dialog|PopupWindow|EditText|WebView|SeekBar|Spinner|Switch|CheckBox)$/.test(n.a.class||'')||
+     ['editable','password','checkable','checked','long-clickable','context-clickable'].some(k=>n.a[k]==='true'))return null;
+ }
+ const rows=children(list),known=new Set(['encountersGridItem_summaryContainer','encountersGridItem_photoContainer',
+  'encountersGridProfile_questionRoot','encountersGridItem_votingContainer'].map(id));
+ if(!rows.length)return null;
+ const gaps=[],protectedBoxes=[];let edge=viewport.y;
+ for(const row of rows){
+  const box=b(row),resource=row.a['resource-id']||'',parts=branch(row);
+  if(row.a.class!=='androidx.compose.ui.platform.ComposeView'||row.a.clickable!=='false'||!row.enabled||
+     !box||box.x!==viewport.x||box.width!==viewport.width||Math.max(box.y,viewport.y)<edge||
+     Math.min(bottom(box),bottom(viewport))<=Math.max(box.y,viewport.y))return null;
+  edge=Math.min(bottom(box),bottom(viewport));
+  if(children(row).length!==1||parts.some(n=>{
+   if(n.a.scrollable==='true'||/(?:ScrollView|RecyclerView)$/.test(n.a.class||''))return true;
+   const child=b(n);if(!child)return false;
+   const top=Math.max(child.y,viewport.y),end=Math.min(bottom(child),bottom(viewport));
+   return end>top&&(child.x<box.x||right(child)>right(box)||top<Math.max(box.y,viewport.y)||end>edge);
+  }))return null;
+  if(!resource){
+   if(parts.some(n=>label(n)||n.a.clickable==='true'||n.a.scrollable==='true'||!['androidx.compose.ui.platform.ComposeView',view].includes(n.a.class)||!contains(box,b(n))))return null;
+   if(box.height>=16&&fullyVisible(row))gaps.push({x:Math.round(box.x+box.width/2),y:Math.round(box.y+box.height/2)});
+  }else if(!known.has(resource))return null;
+  if(resource===id('encountersGridItem_votingContainer'))protectedBoxes.push(box);
+  for(const n of parts){
+   if(n.a.class==='android.widget.Button'||/super.?swipe|compliment|^(?:Like|Not for me|Pass|Send message)$/i.test(label(n))){
+    let action=n;for(let p=n;p&&p!==row;p=p.parent)if(p.a.clickable==='true'){action=p;break;}
+    if(b(action))protectedBoxes.push(b(action));
+   }
+  }
+ }
+ const margin=Math.max(8,Math.round(viewport.width/86));
+ const safe=p=>p&&Number.isInteger(p.x)&&Number.isInteger(p.y)&&p.x>=viewport.x+margin&&p.x<=right(viewport)-margin&&
+  p.y>=Math.max(viewport.y+margin,display.height*.1)&&p.y<=Math.min(bottom(viewport)-margin,display.height*.9)&&
+  !protectedBoxes.some(a=>p.x>=a.x-margin&&p.x<=right(a)+margin&&p.y>=a.y-margin&&p.y<=bottom(a)+margin);
+ let candidates;
+ if(surface){
+  if(!contains(viewport,surface))return null;
+  candidates=[{x:Math.round(surface.x+surface.width/2),y:Math.round(surface.y+surface.height/2)}];
+ }else{
+  gaps.sort((a,c)=>Math.abs(a.y-viewport.y-viewport.height/2)-Math.abs(c.y-viewport.y-viewport.height/2));
+  candidates=[...gaps,...[.5,.35,.65,.2,.8].flatMap(y=>[.5,.2,.8].map(x=>({x:Math.round(viewport.x+viewport.width*x),y:Math.round(viewport.y+viewport.height*y)})))];
+ }
+ const point=candidates.find(safe);if(!point)return null;
+ return {bumbleWheelPoint:point,bumbleWheelKey:hash(['bumble-people-wheel',b(main),b(stack),viewport,top.order,
+  entries.map(e=>e.order).sort((a,c)=>a-c),[toolbar,filter,backtrack,bar,left].map(n=>[n.a['resource-id'],b(n)])])};
+}
 // This optional native promotion has two separate choices. Only the explicitly
 // labelled lower Dismiss choice is exposed; verification and sheet chrome are not.
 function idVerifyPromoDismiss(nodes,visible,{bounds,fullyVisible,label,control}){
@@ -474,6 +580,13 @@ module.exports=function readBumble(xml,options,h){
  if(lists.length!==1||!fullyVisible(lists[0])||!lists[0].enabled)return block('The Bumble profile card is unavailable.');
  const nativeFooterLayout=[main[0],stack[0],root].every(n=>n.a.class==='android.widget.FrameLayout')&&lists[0].a.class==='androidx.recyclerview.widget.RecyclerView';
  if(nativeFooterLayout)result.actionStrategy='footer';
+ const finishProfile=()=>{
+  if(nativeFooterLayout){
+   const route=peopleWheel(nodes,{main:main[0],stack:stack[0],root,list:lists[0],entries,top:top[0],people:people[0],surface:result.footerScrollSurface},h);
+   if(route)Object.assign(result,route);
+  }
+  return result;
+ };
  const cardNodes=visible.filter(n=>within(n,root));
  const media=cardNodes.filter(n=>/.[’']s main (?:photo|video)$/.test(label(n))&&bounds(n));
  if(media.length>1)return block('The main profile media is ambiguous.');
@@ -624,7 +737,7 @@ module.exports=function readBumble(xml,options,h){
   if (clipped) {
    result.controls.like = null;
    result.controls.skip = null;
-   return result;
+   return finishProfile();
   }
   if (!fullyVisible(footer) || actions.size !== labels.length) return unavailable();
   const [pass, paid, like] = labels.map(text => actions.get(text));
@@ -644,10 +757,10 @@ module.exports=function readBumble(xml,options,h){
        bottom(surface)>=host.y || inputs.some(n=>!bounds(n)||overlaps(bounds(n),surface)))
     return block('An overlay covers the Bumble voting controls.');
    result.controls.like=null;result.controls.skip=null;result.footerScrollSurface=surface;
-   return result;
+   return finishProfile();
   }
   result.controls.profilePass = { ...control(pass.button, true), label: 'Not for me' };
   result.controls.profileLike = { ...control(like.button, true), label: 'Like' };
  }
- return result;
+ return finishProfile();
 };

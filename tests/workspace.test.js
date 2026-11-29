@@ -1,15 +1,24 @@
 const {test}=require('node:test');const assert=require('node:assert/strict');const {JSDOM}=require('jsdom');const fs=require('node:fs');const C=require('../shared/core');
 const tick=()=>new Promise(r=>setImmediate(r));
-async function setup(t,{compact=false,initial={},web=false}={}){
+async function setup(t,{compact=false,initial={},web=false,controlledPagePoll=false}={}){
  const dom=new JSDOM('<div id="root"></div>',{url:'https://extension.test/',runScripts:'outside-only'});t.after(()=>dom.window.close());
+ let pagePoll;
+ if(controlledPagePoll){
+  const setInterval=dom.window.setInterval.bind(dom.window);
+  dom.window.setInterval=(callback,delay,...args)=>{
+   if(delay!==2500)return setInterval(callback,delay,...args);
+   assert.equal(pagePoll,undefined,'capture the actual workspace context poll once');pagePoll=callback;return 0;
+  };
+ }
  for(const file of ['shared/core.js','ui/icons.js','ui/workspace.js'])dom.window.eval(fs.readFileSync(file,'utf8'));
  let state=C.publicSettings(C.migrate({sidebarConsentGiven:true,hasCompletedOnboarding:true,...initial}));
  let context={conversationId:'A',name:'A',canMessage:true};const sent=[],pageActions=[],pageCalls=[];let pageHandler,pendingGenerate=async()=>({response:'Draft for A',modelUsed:'test',durationMs:100}),pendingModels=async()=>({models:[],message:'Okay'});let subscriber;
- const bridge={compact,load:async()=>state,save:async p=>{state={...state,...p};subscriber?.({type:'settings',data:state});return state},subscribe:fn=>{subscriber=fn;return()=>{}},authorizeOllama:async()=>true,request:async(action,payload)=>action==='generate'?pendingGenerate():pendingModels(payload),page:async(action,data)=>{pageActions.push(action);pageCalls.push({action,data});if(pageHandler)return pageHandler(action,data);if(action==='send'){sent.push(data);if(data.conversationId!==context.conversationId)throw new Error('Conversation changed');return {ok:true}}return {connected:true,context,session:{status:'idle',count:0,limit:30}}}};
+ const bridge={compact,load:async()=>state,save:async p=>{state={...state,...p};subscriber?.({type:'settings',data:state});return state},subscribe:fn=>{subscriber=fn;return()=>{}},authorizeOllama:async()=>true,request:async(action,payload)=>action==='generate'?pendingGenerate():pendingModels(payload),page:async(action,data)=>{pageActions.push(action);pageCalls.push({action,data,...(action==='start'?{savedSwipeConfig:structuredClone(state.swipeConfig)}:{})});if(pageHandler)return pageHandler(action,data);if(action==='send'){sent.push(data);if(data.conversationId!==context.conversationId)throw new Error('Conversation changed');return {ok:true}}return {connected:true,context,session:{status:'idle',count:0,limit:30}}}};
  bridge.web=web;
  const root=dom.window.document.getElementById('root'),app=await dom.window.SSWorkspace.mount(root,bridge);t.after(()=>app.destroy());
  const click=async selector=>{root.querySelector(selector).click();await tick();await tick()};
- return {root,app,click,sent,pageActions,pageCalls,setPage:fn=>pageHandler=fn,updatePage:data=>subscriber({type:'page',data}),read:()=>state,changeContext:c=>context=c,setGenerate:fn=>pendingGenerate=fn,setModels:fn=>pendingModels=fn,update:p=>subscriber({type:'settings',data:{...state,...p}}),updateSession:session=>subscriber({type:'page',data:{connected:true,context,session}})};
+ const pollPage=async()=>{assert.equal(typeof pagePoll,'function');const before=pageCalls.length;await pagePoll();assert.deepEqual(pageCalls.slice(before).map(c=>c.action),['context']);};
+ return {root,app,click,pollPage,sent,pageActions,pageCalls,setPage:fn=>pageHandler=fn,updatePage:data=>subscriber({type:'page',data}),read:()=>state,changeContext:c=>context=c,setGenerate:fn=>pendingGenerate=fn,setModels:fn=>pendingModels=fn,update:p=>subscriber({type:'settings',data:{...state,...p}}),updateSession:session=>subscriber({type:'page',data:{connected:true,context,session}})};
 }
 test('failed regeneration cannot rebind an existing draft to another match',async t=>{
  const x=await setup(t);x.app.navigate('messages');await x.click('[data-action="generate"]');
@@ -79,13 +88,19 @@ test('web Quick preset preserves the selected background setting',async t=>{
  }
 });
 test('Tinder saves one or both session limits and restores the empty field',async t=>{
- const x=await setup(t,{web:true});
+ const x=await setup(t,{web:true,controlledPagePoll:true});
  for(const [profiles,minutes] of [[1000,null],[null,45],[70,20]]){
   x.app.navigate('swiping');
   x.root.querySelector('[name="maxSwipes"]').value=profiles??'';
   x.root.querySelector('[name="sessionMinutes"]').value=minutes??'';
+  const before=x.pageCalls.length;
   await x.click('[data-action="start"]');
-  assert.equal(x.pageActions.at(-1),'start');
+  // The real passive poll may be the last bridge call, including under load.
+  await x.pollPage();
+  const starts=x.pageCalls.slice(before).filter(call=>call.action==='start');
+  assert.equal(starts.length,1,'this iteration must dispatch exactly one new Start');
+  assert.deepEqual({maxSwipes:starts[0].savedSwipeConfig.maxSwipes,sessionMinutes:starts[0].savedSwipeConfig.sessionMinutes},
+   {maxSwipes:profiles,sessionMinutes:minutes},'the intended limits must be saved before Start');
   assert.equal(x.read().swipeConfig.maxSwipes,profiles);
   assert.equal(x.read().swipeConfig.sessionMinutes,minutes);
   x.app.navigate('overview');x.app.navigate('swiping');
@@ -94,7 +109,7 @@ test('Tinder saves one or both session limits and restores the empty field',asyn
  }
 });
 test('Tinder rejects two empty limits before save or start and presets restore valid limits',async t=>{
- const x=await setup(t);x.app.navigate('swiping');
+ const x=await setup(t,{controlledPagePoll:true});x.app.navigate('swiping');
  x.root.querySelector('[name="maxSwipes"]').value='';
  x.root.querySelector('[name="sessionMinutes"]').value='';
  for(const action of ['saveSwiping','start']){
@@ -104,8 +119,12 @@ test('Tinder rejects two empty limits before save or start and presets restore v
   assert.ok(x.read().swipeConfig.maxSwipes);
  }
  await x.click('[data-action="quickPreset"]');
+ const before=x.pageCalls.length;
  await x.click('[data-action="start"]');
- assert.equal(x.pageActions.at(-1),'start');
+ await x.pollPage();
+ const starts=x.pageCalls.slice(before).filter(call=>call.action==='start');
+ assert.equal(starts.length,1);
+ assert.equal(starts[0].savedSwipeConfig.maxSwipes,30);assert.equal(starts[0].savedSwipeConfig.sessionMinutes,30);
 });
 test('Tinder shows a time-only count without a profile target and a profile-only session without a deadline',async t=>{
  const x=await setup(t);x.app.navigate('swiping');await tick();
@@ -121,13 +140,16 @@ test('Tinder shows a time-only count without a profile target and a profile-only
  assert.doesNotMatch(x.root.querySelector('#session-message').textContent,/deadline/i);
 });
 test('resuming Tinder with an unfinished edit uses the limits of the paused run',async t=>{
- const x=await setup(t);x.app.navigate('swiping');await tick();
+ const x=await setup(t,{controlledPagePoll:true});x.app.navigate('swiping');await tick();
  x.updateSession({status:'paused',phase:'paused',limit:1000,count:16,endsAt:null});
  x.root.querySelector('[name="maxSwipes"]').value='';
  x.root.querySelector('[name="sessionMinutes"]').value='';
+ const before=x.pageCalls.length,saved=structuredClone(x.read().swipeConfig);
  await x.click('[data-action="start"]');
- assert.equal(x.pageActions.at(-1),'start');
- assert.ok(x.read().swipeConfig.maxSwipes);
+ await x.pollPage();
+ const starts=x.pageCalls.slice(before).filter(call=>call.action==='start');
+ assert.equal(starts.length,1);assert.deepEqual(starts[0].savedSwipeConfig,saved);
+ assert.deepEqual(structuredClone(x.read().swipeConfig),saved,'resume must not save unfinished limit edits');
 });
 
 const heldId='a'.repeat(32);

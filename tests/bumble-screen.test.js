@@ -4,6 +4,85 @@ const card=(name='Sample',order=2)=>node('drawing-order="'+order+'"',node('resou
 const feed=(cards=card())=>'<hierarchy>'+node('resource-id="com.bumble.app:id/mainApp_root"',node('resource-id="com.bumble.app:id/encountersStackContainer"',cards)+node('selected="true"',node('content-desc="People"')))+'</hierarchy>';
 const read=(xml,extra={})=>readScreen(xml,{platform:'bumble',foreground:'com.bumble.app',photoIdentity:'0123456789abcdef',...extra});
 const photoViewer=require('node:fs').readFileSync(require('node:path').join(__dirname,'fixtures/mobile/bumble-photo-viewer.xml'),'utf8');
+// Observed native structure with synthetic profile text; no account data or images.
+const wheelFixture=name=>require('node:fs').readFileSync(require('node:path').join(__dirname,'fixtures/mobile/'+name),'utf8');
+const wheelBefore=wheelFixture('bumble-people-wheel.xml'),wheelAfter=wheelFixture('bumble-people-wheel-after.xml');
+const wheelEdit=(xml,id,change)=>xml.replace(/<node\b[^>]*>/g,tag=>tag.includes('resource-id="com.bumble.app:id/'+id+'"')?change(tag):tag);
+const wheelPointWithin=(point,box)=>point&&point.x>box.x&&point.x<box.x+box.width&&point.y>box.y&&point.y<box.y+box.height;
+test('Bumble wheel navigation belongs to the front People card without borrowing queued identity',()=>{
+ const a=read(wheelBefore,{photoIdentity:undefined}),b=read(wheelAfter,{photoIdentity:'fedcba9876543210'});
+ for(const s of [a,b]){assert.equal(s.kind,'profile');assert.equal(s.identity,null);assert.equal(s.profileDiscriminator,null);assert.equal(s.name,'');assert.ok(Object.values(s.controls).every(v=>!v));assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);}
+ assert.deepEqual(a.bumbleWheelPoint,{x:360,y:652});assert.deepEqual(b.bumbleWheelPoint,{x:360,y:780});
+ assert.equal(a.bumbleWheelKey,b.bumbleWheelKey,'scroll offsets and private content do not define ownership');
+ const renamed=read(wheelBefore.replaceAll('Example detail','Other synthetic content').replaceAll('Queued','Another queued'));
+ assert.equal(renamed.bumbleWheelKey,a.bumbleWheelKey);
+});
+test('Bumble photo-only native viewport remains traversable by wheel without a passive landing gap',()=>{
+ // Retain the real chrome/queued layout but fill the foreground list with a
+ // full photo surface; ACTION_SCROLL is allowed over that clickable photo.
+ const photo='<node package="com.bumble.app" enabled="true" class="androidx.compose.ui.platform.ComposeView" resource-id="com.bumble.app:id/encountersGridItem_photoContainer" bounds="[16,176][704,1099]" clickable="false" focusable="false" scrollable="false"><node package="com.bumble.app" enabled="true" class="android.view.View" bounds="[16,176][704,1099]" clickable="true" focusable="true" scrollable="false" /></node>';
+ const xml=replaceFrontRows(wheelBefore,photo),s=read(xml,{photoIdentity:undefined});
+ assert.equal(s.kind,'profile');assert.equal(s.identity,null);assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);
+ assert.ok(wheelPointWithin(s.bumbleWheelPoint,{x:16,y:176,width:688,height:923}));assert.ok(Object.values(s.controls).every(v=>!v));
+});
+function replaceFrontRows(xml,children){
+ const start=xml.indexOf('<node',xml.indexOf('resource-id="com.bumble.app:id/encountersGridProfile_list"'));
+ let depth=0,end=start;for(const match of xml.slice(start).matchAll(/<\/?node\b[^>]*>/g)){
+  if(match[0].startsWith('</')){if(!depth){end=start+match.index;break;}depth--;}else if(!match[0].endsWith('/>'))depth++;
+ }
+ return xml.slice(0,start)+children+xml.slice(end);
+}
+test('Bumble wheel metadata rejects ambiguous layers, broken chrome and unowned overlays',()=>{
+ const extra='<node package="com.bumble.app" enabled="true" class="android.view.View" bounds="[16,176][704,1099]" clickable="true" focusable="true" scrollable="false" />';
+ const layer=wheelBefore.indexOf('resource-id="com.bumble.app:id/encountersStackContainer"');
+ const afterStack=wheelBefore.slice(layer),frontOrder=afterStack.indexOf('drawing-order="2"');
+ const variants=[
+  wheelBefore.slice(0,layer)+afterStack.slice(0,frontOrder)+afterStack.slice(frontOrder).replace('drawing-order="2"','drawing-order="1"'),
+  wheelBefore.replace('selected="true"','selected="false"'),
+  wheelEdit(wheelBefore,'encountersGridProfile_list',tag=>tag.replace('scrollable="true"','scrollable="false"')),
+  wheelEdit(wheelBefore,'navigationToolbar',tag=>tag.replace('[0,48][720,160]','[0,48][720,900]')),
+  wheelEdit(wheelBefore,'mainApp_navigationTabBar',tag=>tag.replace('[0,1115][720,1232]','[0,600][720,1232]')),
+  wheelBefore.replace('id/discovery_root','id/unknown_screen'),
+  wheelBefore.replace('package="com.bumble.app"','package="android"'),
+  wheelBefore.replace('</hierarchy>',extra+'</hierarchy>'),
+  wheelBefore.replace(/<node\b[^>]*resource-id="com.bumble.app:id\/encountersGridProfile_list"[^>]*>/,extra+'$&'),
+  wheelBefore.replace(/<node\b[^>]*resource-id="com.bumble.app:id\/encountersGridItem_photoContainer"[^>]*>/,'$&'+extra),
+  replaceFrontRows(wheelBefore,extra),
+  replaceFrontRows(wheelBefore,extra.replace('android.view.View','android.widget.EditText')),
+ ];
+ for(const [i,xml]of variants.entries()){assert.notEqual(xml,wheelBefore);const s=read(xml);assert.ok(!s.bumbleWheelPoint,'point variant '+i);assert.ok(!s.bumbleWheelKey,'key variant '+i);}
+ assert.ok(!read(wheelBefore,{foreground:'co.hinge.app'}).bumbleWheelPoint);
+ assert.ok(!read(photoViewer).bumbleWheelPoint);
+});
+function wheelFooter(top=600){
+ const box=(x,y,w,h)=>'['+x+','+y+']['+(x+w)+','+(y+h)+']';
+ const outer=box(16,top,688,499),host=box(16,top,688,Math.min(499,1099-top)),inner=box(40,top,640,499);
+ return footerNode('androidx.compose.ui.platform.ComposeView',host,'resource-id="com.bumble.app:id/encountersGridItem_votingContainer" clickable="false"',
+  footerNode('android.view.View',outer,'clickable="false"',footerNode('android.view.View',inner,'clickable="false"',
+   footerAction('Not for me',box(64,top+300,112,112))+footerAction('Send SuperSwipe',box(300,top+80,120,120))+footerAction('Like',box(544,top+300,112,112)))));
+}
+test('Bumble wheel remains available above full and clipped footers while preserving ordinary voting guards',()=>{
+ for(const top of [600,800]){
+  const s=read(replaceFrontRows(wheelBefore,wheelFooter(top)));
+  assert.equal(s.kind,'profile');assert.equal(s.identity,null);assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);
+  assert.ok(wheelPointWithin(s.bumbleWheelPoint,{x:16,y:176,width:688,height:top-176}));
+  if(top===600){assert.equal(s.controls.profileLike.label,'Like');assert.equal(s.controls.profilePass.label,'Not for me');}
+  else assert.ok(Object.values(s.controls).every(v=>!v));
+ }
+ const footerOnly=read(nativeFooterFeed());assert.ok(!footerOnly.bumbleWheelKey,'abbreviated chrome is not a native wheel owner');
+});
+test('Bumble wheel accepts the initial native summary without requiring or changing identity',()=>{
+ const marker='resource-id="com.bumble.app:id/encountersGridItem_summaryContainer"';
+ const tags=[...wheelBefore.matchAll(/<node\b[^>]*>/g)],start=tags.find(t=>t[0].includes(marker)).index;
+ let depth=0,end;
+ for(const t of wheelBefore.slice(start).matchAll(/<\/?node\b[^>]*>/g)){
+  if(t[0].startsWith('</'))depth--;else if(!t[0].endsWith('/>'))depth++;
+  if(!depth){end=start+t.index+t[0].length;break;}
+ }
+ const s=read(replaceFrontRows(wheelBefore,wheelBefore.slice(start,end)));
+ assert.equal(s.kind,'profile');assert.equal(s.name,'Queued');assert.ok(s.identity);assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);
+ assert.ok(wheelPointWithin(s.bumbleWheelPoint,{x:16,y:176,width:688,height:923}));
+});
 test('Bumble exact fullscreen photo viewer exposes only a nonvoting recovery marker',()=>{
  const s=read(photoViewer);
  assert.equal(s.kind,'blocked');assert.match(s.bumblePhotoViewerKey,/^[a-f0-9]{64}$/);

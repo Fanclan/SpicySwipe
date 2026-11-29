@@ -1097,11 +1097,30 @@ class MobileController{
   }
   this.reason='Waiting to observe Bumble after the reserved Back request. No profile slot was consumed.';return waiting;
  }
+ async scrollBumble(s,options,t,valid=()=>true){
+  const wheel=this.platform==='bumble'&&this.isManagedPhone(this.binding);
+  if(!wheel)return this.android.scrollProfile(options,()=>{try{this.assert(t,valid);return true}catch{return false}});
+  const scope=()=>JSON.stringify([this.binding,this.config,this.session.config,this.session.runId,this.session.count,this.reservedCount,this.session.endsAt,this.lastAction]);
+  const expected=scope(),owned=()=>valid()&&scope()===expected&&!this.draft&&this.binding?.serial===t.serial;
+  this.assert(t,owned);
+  const route=card=>card?.kind==='profile'&&card.actionStrategy==='footer'&&/^[a-f0-9]{64}$/.test(card.bumbleWheelKey||'')&&
+   Number.isInteger(card.bumbleWheelPoint?.x)&&Number.isInteger(card.bumbleWheelPoint?.y)&&
+   !card.controls?.composer&&!card.controls?.sendLike&&!card.controls?.sendMessage&&!card.composerText?.trim();
+  if(!this.android.wheelBumbleProfile||!this.android.deviceIdentity||!route(s))throw transientError('The native Bumble wheel surface is unavailable.');
+  const key=s.bumbleWheelKey,point={...s.bumbleWheelPoint};
+  await this.verifyBinding(t);this.assert(t,owned);
+  const current=await this.fresh(s,t,owned);this.assert(t,owned);
+  if(this.observedForeground!=='com.bumble.app'||!route(current)||current.bumbleWheelKey!==key||
+     current.bumbleWheelPoint.x!==point.x||current.bumbleWheelPoint.y!==point.y)
+   throw transientError('The native Bumble wheel surface changed.');
+  const amount=Math.max(1,Math.min(4,Math.round(options.fraction*6)));
+  await this.android.wheelBumbleProfile(point,()=>{try{this.assert(t,owned);return true}catch{return false}},options.direction,amount);
+  this.assert(t,owned);
+ }
  async repositionBumbleFooter(s,t,valid=()=>true){
   await this.verifyBinding(t);const current=await this.fresh(s,t,valid);this.assert(t,valid);
   if(!current.footerScrollSurface)throw transientError('The Bumble footer scroll surface changed.');
-  const stillValid=()=>{try{this.assert(t,valid);return true}catch{return false}};
-  await this.android.scrollProfile({fraction:.2,direction:'up',duration:550,surface:current.footerScrollSurface},stillValid);
+  await this.scrollBumble(current,{fraction:.2,direction:'up',duration:550,surface:current.footerScrollSurface},t,valid);
   await this.pauseFor(450,t);this.assert(t,valid);
   const after=await this.read(t);this.assert(t,valid);
   if(after.kind!=='profile'||after.actionStrategy!=='footer'||after.footerScrollSurface||
@@ -1121,7 +1140,7 @@ class MobileController{
   const move=async(direction,fraction,dwell=true)=>{
    if(s.footerScrollSurface){s=await this.repositionBumbleFooter(s,t);verify();return}
    if(dwell&&this.config.swipe.browsePhotos)await this.pauseFor(1000*(this.config.swipe.minPhotoSeconds+this.random()*(this.config.swipe.maxPhotoSeconds-this.config.swipe.minPhotoSeconds)),t,sleep);
-   await this.android.scrollProfile({fraction,direction,duration:Math.round(300+this.random()*400)},()=>{try{this.assert(t);return true}catch{return false}});this.assert(t);await this.pauseFor(450,t,sleep);s=await this.read(t);verify();
+   await this.scrollBumble(s,{fraction,direction,duration:Math.round(300+this.random()*400)},t);this.assert(t);await this.pauseFor(450,t,sleep);s=await this.read(t);verify();
   };
   // A session may begin halfway down a profile. Return to its main photo first.
   for(let i=0;!s.controls.like&&i<24;i++)await move('down',.65,false);
@@ -1179,7 +1198,7 @@ class MobileController{
   // the durable action guard until two main-card observations prove transition.
   if(this.platform==='bumble')for(let i=0;current.kind==='profile'&&current.actionStrategy==='footer'&&!current.identity&&i<24;i++){
    await this.fresh(current,t,valid);this.assert(t,valid);
-   await this.android.scrollProfile({fraction:.65,direction:'down',duration:400},()=>{try{this.assert(t,valid);return true}catch{return false}});
+   await this.scrollBumble(current,{fraction:.65,direction:'down',duration:400},t,valid);
    await this.pauseFor(450,t);this.assert(t,valid);current=await observe();
    if(current.footerScrollSurface)return false;
   }
@@ -1258,7 +1277,7 @@ class MobileController{
   for(let i=0;!s.controls?.[key]&&i<24;i++){
    if(s.footerScrollSurface)s=await this.repositionBumbleFooter(s,t,valid);
    else{
-    this.assert(t,valid);await this.android.scrollProfile({fraction:.65,direction:'up',duration:directToFooter?250:400},()=>{try{this.assert(t,valid);return true}catch{return false}});
+    this.assert(t,valid);await this.scrollBumble(s,{fraction:.65,direction:'up',duration:directToFooter?250:400},t,valid);
     // UIAutomator waits for idle when reading the new viewport.
     if(!directToFooter)await this.pauseFor(450,t);
     this.assert(t,valid);s=await this.read(t);this.assert(t,valid);

@@ -641,6 +641,41 @@ test('wheelDiscover dispatches one bounded generic mouse scroll to the foregroun
  assert.equal(commands().length,2);
 });
 
+test('Bumble profile wheel sends only bounded ACTION_SCROLL to the visible focused main activity',async t=>{
+ const main='com.bumble.app/.ui.main.AppMainActivity';
+ for(const mode of ['up','down','old-synthetic-component','viewer','dialog','hidden','wrong-display','wrong-package','missing-focus','cancel','selection','epoch','lost']){
+  const f=fixture(t);await f.android.select('emulator-5554');let valid=true;
+  f.setHandler(args=>{
+   if(args.includes('window')){
+    // The windows subcommand omits focus lines on the managed Android image.
+    if(args.at(-1)!=='window')return 'WINDOW MANAGER WINDOWS\n';
+    if(mode==='cancel')valid=false;if(mode==='selection')f.android.serial='emulator-5556';if(mode==='epoch')f.android.cancelInput();
+    const component=mode==='viewer'?'com.bumble.app/.ui.profile2.fullscreen.PhotoBrowserActivity':mode==='old-synthetic-component'?'com.bumble.app/.AppMainActivity':main;
+    let output=homeWindows(component,mode==='dialog'?'APPLICATION_ATTACHED_DIALOG':'BASE_APPLICATION').replace(launcher+' t16',component+' t16')+
+     '\n mDisplayId=0 mOwnerUid=10123 package=com.bumble.app\n mHasSurface=true isReadyForDisplay()=true\n Surface: shown=true isOnScreen=true\n isVisible=true';
+    if(mode==='hidden')output=output.replace('isVisible=true','isVisible=false');
+    if(mode==='wrong-display')output=output.replace('mDisplayId=0','mDisplayId=1');
+    if(mode==='wrong-package')output=output.replace('package=com.bumble.app','package=other.app');
+    if(mode==='missing-focus')output=output.replace('mCurrentFocus=','unknown=');
+    return output;
+   }
+   if(args.includes('dumpsys'))return 'Viewport INTERNAL: displayId=0, logicalFrame=[0, 0, 720, 1280], isActive=[1]';
+   if(args.includes('mouse')&&mode==='lost')throw Object.assign(Error('lost acknowledgement'),{code:1});
+  });
+  const operation=f.android.wheelBumbleProfile({x:360,y:652},()=>valid,mode==='down'?'down':'up',4);
+  if(['up','down'].includes(mode))await operation;else await assert.rejects(operation,undefined,mode);
+  const inputs=f.calls.filter(c=>c.args.includes('input')&&!c.args.includes('dumpsys')).map(c=>c.args);
+  assert.deepEqual(inputs,['up','down','lost'].includes(mode)?[['-s','emulator-5554','shell','input','mouse','scroll','360','652','--axis',mode==='down'?'VSCROLL,4':'VSCROLL,-4']]:[],mode);
+ }
+ const f=fixture(t);await f.android.select('emulator-5554');
+ for(const [point,valid,direction,amount] of [
+  [null,()=>true,'up',1],[{x:360,y:652},null,'up',1],[{x:360,y:652},()=>true,'forward',1],
+  ...[0,5,1.5,NaN].map(amount=>[{x:360,y:652},()=>true,'up',amount]),
+  ...[{x:-1,y:652},{x:1080,y:652},{x:360,y:1},{x:360.5,y:652}].map(point=>[point,()=>true,'up',1])
+ ])await assert.rejects(f.android.wheelBumbleProfile(point,valid,direction,amount));
+ assert.equal(f.calls.filter(c=>c.args.includes('mouse')).length,0);
+});
+
 test('Bumble viewer Back requires exact resumed and focused base activity before its durable reservation',async t=>{
  const viewer='com.bumble.app/.ui.profile2.fullscreen.PhotoBrowserActivity',main='com.bumble.app/.AppMainActivity';
  for(const mode of ['viewer','main','dialog','resumed-other','ambiguous','cancel','reserve-cancel','storage','lost']){
