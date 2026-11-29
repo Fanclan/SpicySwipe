@@ -114,6 +114,91 @@ test('Bumble wheel accepts vertically clipped passive spacers but rejects visibl
   xml.replace(/<node\b[^>]*bounds="\[40,1088\]\[680,1120\]"[^>]*>/,tag=>tag.replace('clickable="false"','clickable="true"')),
  ]){assert.notEqual(bad,xml);const blocked=read(bad);assert.ok(!blocked.bumbleWheelKey);assert.ok(!blocked.bumbleWheelPoint);}
 });
+test('Bumble wheel recognizes the native resource-less passive body separately from blank spacers',()=>{
+ const xml=wheelFixture('bumble-people-wheel-passive-body.xml'),s=read(xml);
+ assert.equal(s.kind,'profile');assert.equal(s.actionStrategy,'footer');
+ assert.equal(s.identity,null);assert.equal(s.profileDiscriminator,null);assert.equal(s.name,'');
+ assert.ok(Object.values(s.controls).every(v=>!v));assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);
+ assert.deepEqual(s.bumbleWheelPoint,{x:360,y:592},'the blank spacer above the body remains the preferred point');
+ const renamed=read(xml.replaceAll('Example section','Different section').replaceAll('Example detail','Different detail'));
+ assert.equal(renamed.bumbleWheelKey,s.bumbleWheelKey);assert.deepEqual(renamed.bumbleWheelPoint,s.bumbleWheelPoint);
+ const edit=(box,change)=>xml.replace(/<node\b[^>]*>/g,tag=>tag.includes('bounds="'+box+'"')?change(tag):tag);
+ for(const bad of [
+  edit('[16,608][704,983]',tag=>tag.replace('clickable="false"','clickable="true"')),
+  edit('[72,624][282,669]',tag=>tag.replace('focusable="false"','focusable="true"')),
+  edit('[72,685][575,763]',tag=>tag.replace('scrollable="false"','scrollable="true"')),
+  edit('[72,685][575,763]',tag=>tag.replace('android.view.View','android.widget.EditText')),
+  edit('[72,685][575,763]',tag=>tag.replace('resource-id=""','resource-id="com.bumble.app:id/unknown_action"')),
+  edit('[72,624][282,669]',tag=>tag.replace('android.widget.TextView','android.widget.Button')),
+  edit('[40,608][680,983]',tag=>tag.replace('[40,608][680,983]','[0,600][720,983]')),
+  edit('[72,685][575,763]',tag=>tag.replace('[72,685][575,763]','[0,685][720,763]')),
+ ]){assert.notEqual(bad,xml);const rejected=read(bad);assert.ok(!rejected.bumbleWheelKey);assert.ok(!rejected.bumbleWheelPoint);}
+});
+test('Bumble wheel accepts the native passive icon and two-line detail row above a clipped footer',()=>{
+ const xml=wheelFixture('bumble-wheel-sequence/17.xml'),s=read(xml);
+ assert.equal(s.kind,'profile');assert.equal(s.identity,null);assert.equal(s.profileDiscriminator,null);
+ assert.ok(Object.values(s.controls).every(v=>!v));assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);
+ assert.deepEqual(s.bumbleWheelPoint,{x:360,y:648});
+ const edit=(box,change)=>xml.replace(/<node\b[^>]*>/g,tag=>tag.includes('bounds="'+box+'"')?change(tag):tag);
+ for(const bad of [
+  edit('[72,743][648,839]',tag=>tag.replace('clickable="false"','clickable="true"')),
+  edit('[144,749][326,794]',tag=>tag.replace('focusable="false"','focusable="true"')),
+  edit('[144,749][326,794]',tag=>tag.replace('hint=""','hint="Message"')),
+  edit('[144,794][325,832]',tag=>tag.replace('android.widget.TextView','android.widget.EditText')),
+  edit('[72,767][120,815]',tag=>tag.replace('android.view.View','android.widget.Button')),
+  edit('[72,743][648,839]',tag=>tag.replace('resource-id=""','resource-id="com.bumble.app:id/unknown_input"')),
+  edit('[72,767][120,815]',tag=>tag.replace('[72,767][120,815]','[72,767][180,815]')),
+  edit('[144,794][325,832]',tag=>tag.replace('[144,794][325,832]','[144,780][325,832]')),
+  edit('[144,794][325,832]',tag=>tag.replace('[144,794][325,832]','[144,794][700,832]')),
+ ]){assert.notEqual(bad,xml);const rejected=read(bad);assert.ok(!rejected.bumbleWheelKey);assert.ok(!rejected.bumbleWheelPoint);}
+});
+test('Bumble wheel excludes the entire native voting and Block/Report rows at clipped and full profile bottoms',()=>{
+ for(const [file,y,voting,report]of [
+  ['19.xml',632,[648,1028],[1060,1099]],['20.xml',504,[520,900],[932,1099]],
+  ['21.xml',788,[392,772],[804,1099]],['22.xml',747,[351,731],[763,1067]],
+ ]){
+  const xml=wheelFixture('bumble-wheel-sequence/'+file),s=read(xml);
+  assert.equal(s.kind,'profile');assert.equal(s.identity,null);assert.equal(s.profileDiscriminator,null);
+  assert.deepEqual(Object.keys(s.controls).filter(k=>s.controls[k]),['profilePass','profileLike']);
+  assert.deepEqual(s.bumbleWheelPoint,{x:360,y},file);assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);
+  for(const [top,bottom]of [voting,report])assert.ok(s.bumbleWheelPoint.y<top-8||s.bumbleWheelPoint.y>bottom+8,file+' protected row');
+ }
+ const xml=wheelFixture('bumble-wheel-sequence/22.xml');
+ const edit=(box,change)=>xml.replace(/<node\b[^>]*>/g,tag=>tag.includes('bounds="'+box+'"')?change(tag):tag);
+ for(const bad of [
+  xml.replaceAll('blockReportContainerV2','unknown_report_container'),
+  xml.replaceAll('content-desc="Block"','content-desc="Unknown action"'),
+  xml.replaceAll('content-desc="Report"','content-desc="Buy now"'),
+  wheelEdit(xml,'encountersGridItem_blockReportContainerV2',tag=>tag.replace('clickable="false"','clickable="true"')),
+  edit('[16,763][704,1067]',tag=>tag.replace('scrollable="false"','scrollable="true"')),
+ ]){assert.notEqual(bad,xml);const rejected=read(bad);assert.ok(!rejected.bumbleWheelKey);assert.ok(!rejected.bumbleWheelPoint);}
+});
+test('Bumble wheel keeps one navigation owner and preserves each captured frame’s independent voting evidence',()=>{
+ const directory=require('node:path').join(__dirname,'fixtures/mobile/bumble-wheel-sequence');
+ // The next forward wheel at the bottom reproduced frame22 exactly, so frame23
+ // references the same anonymous hierarchy.
+ const frames=JSON.parse(require('node:fs').readFileSync(require('node:path').join(directory,'frames.json'),'utf8'));
+ assert.deepEqual(frames.map(frame=>frame.step),frames.map((_,i)=>i+1),'capture order includes repeated boundary frames');
+ const files=require('node:fs').readdirSync(directory).filter(name=>name.endsWith('.xml')).sort();
+ assert.deepEqual(files,[...new Set(frames.map(frame=>frame.file))].sort(),'every captured frame is covered');
+ const initial=read(wheelFixture('bumble-people-wheel-passive-body.xml'),{photoIdentity:undefined});
+ const overlay='<node package="com.bumble.app" class="android.view.View" enabled="true" clickable="true" bounds="[16,176][704,1099]" text="Unknown action" />';
+ for(const expected of frames){
+  const {file}=expected;
+  const xml=require('node:fs').readFileSync(require('node:path').join(directory,file),'utf8');
+  const s=read(xml,{photoIdentity:undefined});
+  assert.equal(s.kind,'profile',file);assert.equal(s.actionStrategy,'footer',file);
+  assert.equal(Boolean(s.identity),expected.identity,file);assert.equal(Boolean(s.profileDiscriminator),expected.discriminator,file);
+  assert.deepEqual(Object.keys(s.controls).filter(k=>s.controls[k]),expected.controls,file);
+  assert.equal(s.bumbleWheelKey,initial.bumbleWheelKey,file);
+  assert.deepEqual(s.bumbleWheelPoint,{x:expected.point[0],y:expected.point[1]},file);
+  assert.ok(wheelPointWithin(s.bumbleWheelPoint,{x:16,y:176,width:688,height:923}),file);
+  for(const bad of [xml.replaceAll('selected="true"','selected="false"'),xml.replace('</hierarchy>',overlay+'</hierarchy>')]){
+   assert.notEqual(bad,xml,file);const rejected=read(bad);
+   assert.ok(!rejected.bumbleWheelKey,file);assert.ok(!rejected.bumbleWheelPoint,file);
+  }
+ }
+});
 test('Bumble exact fullscreen photo viewer exposes only a nonvoting recovery marker',()=>{
  const s=read(photoViewer);
  assert.equal(s.kind,'blocked');assert.match(s.bumblePhotoViewerKey,/^[a-f0-9]{64}$/);

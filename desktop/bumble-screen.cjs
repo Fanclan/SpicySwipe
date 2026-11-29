@@ -103,8 +103,61 @@ function peopleWheel(nodes,context,h){
      /(?:Dialog|PopupWindow|EditText|WebView|SeekBar|Spinner|Switch|CheckBox)$/.test(n.a.class||'')||
      ['editable','password','checkable','checked','long-clickable','context-clickable'].some(k=>n.a[k]==='true'))return null;
  }
+ const reportId=id('encountersGridItem_blockReportContainerV2');
  const rows=children(list),known=new Set(['encountersGridItem_summaryContainer','encountersGridItem_photoContainer',
   'encountersGridProfile_questionRoot','encountersGridItem_aboutContainer','encountersGridItem_votingContainer'].map(id));
+ // Native detail sections can omit their resource ID. Recognize their passive
+ // wrapper/heading/chip structure without treating content as identity or input.
+ const passiveDetail=n=>{
+  const parts=children(n);
+  if(!parts.length)return !n.a.text&&Boolean(n.a['content-desc']);
+  const [icon,first,second]=parts;
+  if(parts.length!==3||label(n)||icon.a.class!==view||label(icon)||
+     [first,second].some(n=>n.a.class!=='android.widget.TextView'||!n.a.text||n.a['content-desc'])||
+     parts.some(n=>children(n).length))return false;
+  const box=b(n),[mark,line1,line2]=parts.map(b);
+  if(!box)return n.a.bounds==='[0,0][0,0]'&&parts.every(n=>n.a.bounds==='[0,0][0,0]');
+  if(parts.some(n=>{const child=b(n);return child?!contains(box,child):n.a.bounds!=='[0,0][0,0]';}))return false;
+  return (!mark||!line1||right(mark)<=line1.x)&&(!mark||!line2||right(mark)<=line2.x)&&
+   (!line1||!line2||line1.x===line2.x&&bottom(line1)<=line2.y);
+ };
+ const passiveBody=row=>{
+  const [outer]=children(row),[inset]=children(outer),panels=children(inset),[decoration,content]=panels;
+  const fields=children(content),[heading,...chips]=fields;
+  if(children(row).length!==1||children(outer).length!==1||panels.length!==2||chips.length<1||
+     [outer,inset,decoration,content,...chips].some(n=>n?.a.class!==view)||heading?.a.class!=='android.widget.TextView'||
+     [decoration,heading].some(n=>children(n).length)||[row,outer,inset,content].some(label)||
+     !heading.a.text||heading.a['content-desc']||decoration.a.text||!decoration.a['content-desc']||chips.some(n=>!passiveDetail(n)))return false;
+  if(branch(row).some(n=>!n.enabled||n.a.enabled!=='true'||n.a['resource-id']||n.a.hint||
+     ['clickable','focusable','scrollable'].some(k=>n.a[k]!=='false')||n.a.focused==='true'||n.a.selected==='true'))return false;
+  const host=b(row),wrapper=b(outer),inner=b(inset);
+  if(!wrapper||!inner||wrapper.x!==host.x||wrapper.width!==host.width||
+     inner.y!==wrapper.y||inner.height!==wrapper.height||inner.x<=wrapper.x||right(inner)>=right(wrapper)||
+     !same(inner,b(decoration))||!same(inner,b(content)))return false;
+  return fields.every(n=>{const box=b(n);return box?contains(inner,box):n.a.bounds==='[0,0][0,0]';});
+ };
+ // These native roles are never navigation targets or exposed action controls.
+ // Recognize the observed Block/Report row only to exclude its entire surface.
+ const reportRow=row=>{
+  const [outer]=children(row),[inset]=children(outer),choices=children(inset);
+  if(rows.filter(n=>n.a['resource-id']===reportId).length!==1||children(row).length!==1||children(outer).length!==1||
+     [outer,inset,...choices].some(n=>n?.a.class!==view)||choices.length!==2)return false;
+  const wrapper=b(outer),inner=b(inset),host=b(row),captions=new Set();
+  if(!wrapper||!inner||wrapper.x!==host.x||wrapper.width!==host.width||inner.y!==wrapper.y||inner.height!==wrapper.height||
+     inner.x<=wrapper.x||right(inner)>=right(wrapper))return false;
+  for(const [i,choice]of choices.entries()){
+   const parts=children(choice),[caption,decoration,icon,role]=parts,box=b(choice);
+   if(parts.length!==4||[caption,decoration,icon].some(n=>n.a.class!==view)||role.a.class!=='android.widget.Button'||
+      parts.some(n=>children(n).length)||caption.a['content-desc']!==['Block','Report'][i]||
+      !box||!contains(inner,box)||![caption,decoration,role].every(n=>same(box,b(n)))||!contains(box,b(icon)))return false;
+   captions.add(caption);
+  }
+  const first=b(choices[0]),second=b(choices[1]);
+  if(first.x!==second.x||first.width!==second.width||bottom(first)>=second.y)return false;
+  return branch(row).every(n=>n.enabled&&n.a.enabled==='true'&&!n.a.text&&!n.a.hint&&
+   (n===row||!n.a['resource-id'])&&(captions.has(n)||!label(n))&&
+   ['clickable','focusable','scrollable'].every(k=>n.a[k]==='false')&&n.a.focused!=='true'&&n.a.selected!=='true');
+ };
  if(!rows.length)return null;
  const gaps=[],protectedBoxes=[];let edge=viewport.y;
  for(const row of rows){
@@ -119,7 +172,7 @@ function peopleWheel(nodes,context,h){
    const top=Math.max(child.y,viewport.y),end=Math.min(bottom(child),bottom(viewport));
    return end>top&&(child.x<box.x||right(child)>right(box)||top<Math.max(box.y,viewport.y)||end>edge);
   }))return null;
-  if(!resource){
+  if(!resource&&!passiveBody(row)){
    // Compose can report a clipped spacer host with children extending below
    // the viewport. Require each passive child's visible part inside the row.
    if(parts.some(n=>{
@@ -128,8 +181,9 @@ function peopleWheel(nodes,context,h){
      !child||end<=top||!contains(box,{...child,y:top,height:end-top});
    }))return null;
    if(box.height>=16&&fullyVisible(row))gaps.push({x:Math.round(box.x+box.width/2),y:Math.round(box.y+box.height/2)});
-  }else if(!known.has(resource))return null;
-  if(resource===id('encountersGridItem_votingContainer'))protectedBoxes.push(box);
+  }else if(resource===reportId){if(!reportRow(row))return null;}
+  else if(resource&&!known.has(resource))return null;
+  if(resource===id('encountersGridItem_votingContainer')||resource===reportId)protectedBoxes.push(box);
   for(const n of parts){
    if(n.a.class==='android.widget.Button'||/super.?swipe|compliment|^(?:Like|Not for me|Pass|Send message)$/i.test(label(n))){
     let action=n;for(let p=n;p&&p!==row;p=p.parent)if(p.a.clickable==='true'){action=p;break;}
