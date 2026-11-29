@@ -1197,7 +1197,10 @@ class MobileController{
   // A footer has no name/photo. Recover observation by scrolling only, retaining
   // the durable action guard until two main-card observations prove transition.
   if(this.platform==='bumble')for(let i=0;current.kind==='profile'&&current.actionStrategy==='footer'&&!current.identity&&i<24;i++){
-   await this.fresh(current,t,valid);this.assert(t,valid);
+   // Managed wheel navigation performs its own fresh read after binding checks.
+   // Custom touch navigation still needs this independent pre-input observation.
+   if(!this.isManagedPhone(this.binding))await this.fresh(current,t,valid);
+   this.assert(t,valid);
    await this.scrollBumble(current,{fraction:.65,direction:'down',duration:400},t,valid);
    await this.pauseFor(450,t);this.assert(t,valid);current=await observe();
    if(current.footerScrollSurface)return false;

@@ -1450,7 +1450,17 @@ test('Bumble footer search rejects contradictory same-name static identity',asyn
  const initial=bumble({actionStrategy:'footer',profileDiscriminator:'original-age'}),changed=bumble({actionStrategy:'footer',identity:'other',profileDiscriminator:'different-age',controls:{profileLike:control('Like')}});const x=setup(initial,{platform:'bumble',scroll:()=>x.set(changed)});await assert.rejects(x.c.act('like',x.c.token()),/changed/i);assert.equal(x.calls.filter(v=>v==='tap').length,0);assert.equal(x.c.lastAction,null);
 });
 test('pending Bumble footer action returns to main card read-only and verifies a late transition',async()=>{
- const footer=bumble({actionStrategy:'footer',identity:null,name:'',controls:{profileLike:control('Like')}}),next=bumble({actionStrategy:'footer',name:'Next',identity:'next'});const x=setup(footer,{platform:'bumble',scroll:()=>x.set(next)});x.c.lastAction={identity:'original',name:'Original'};x.c.session.count=10;const pending=x.c.lastAction;assert.equal(await x.c.reconcilePending(pending,x.c.token(),()=>true),true);assert.equal(x.c.lastAction,null);assert.equal(x.c.session.count,10);assert.equal(x.calls.filter(v=>v==='tap').length,0);assert.equal(x.calls.filter(v=>v?.direction==='down').length,1);
+ const footer=bumble({actionStrategy:'footer',identity:null,name:'',controls:{profileLike:control('Like')}}),next=bumble({actionStrategy:'footer',name:'Next',identity:'next'});const x=setup(footer,{platform:'bumble',scroll:()=>x.set(next)});x.c.lastAction={identity:'original',name:'Original'};x.c.session.count=10;const pending=x.c.lastAction;
+ const hierarchy=x.android.hierarchy;let reads=0;x.android.hierarchy=async()=>{reads++;return hierarchy()};
+ assert.equal(await x.c.reconcilePending(pending,x.c.token(),()=>true),true);assert.equal(x.c.lastAction,null);assert.equal(x.c.session.count,10);assert.equal(x.calls.filter(v=>v==='tap').length,0);assert.equal(x.calls.filter(v=>v?.direction==='down').length,1);
+ assert.equal(reads,4,'custom phones retain the pre-touch fresh read plus two transition observations');
+});
+test('custom Bumble pending recovery rejects a changed fresh screen before touch navigation',async()=>{
+ const footer=bumble({actionStrategy:'footer',identity:null,name:'',controls:{}}),x=setup(footer,{platform:'bumble'});
+ const guard=x.c.lastAction={identity:'original',name:'Original'},hierarchy=x.android.hierarchy;let reads=0;
+ x.android.hierarchy=async()=>++reads===2?{xml:bumble({kind:'blocked',identity:null,screenKey:'overlay',controls:{}}),foreground:'com.bumble.app'}:hierarchy();
+ await assert.rejects(x.c.reconcilePending(guard,x.c.token(),()=>true),/changed/i);
+ assert.equal(reads,2);assert.equal(x.c.lastAction,guard);assert.deepEqual(x.calls,[]);
 });
 test('pending Bumble read-only top recovery is bounded and retains guard on an unknown screen',async()=>{
  const footer=bumble({actionStrategy:'footer',identity:null,name:'',controls:{profileLike:control('Like')}}),x=setup(footer,{platform:'bumble',scroll:()=>x.set(bumble({kind:'blocked',identity:null,reason:'unknown'}))});x.c.lastAction={identity:'original',name:'Original'};assert.equal(await x.c.reconcilePending(x.c.lastAction,x.c.token(),()=>true),false);assert.ok(x.c.lastAction);assert.equal(x.calls.filter(v=>v==='tap').length,0);assert.equal(x.calls.filter(v=>v?.direction).length,1);
@@ -1639,15 +1649,47 @@ test('managed Bumble pending footer recovery wheels without another Like and nee
  const footer=wheelBumbleCard({screenKey:'footer',identity:null,name:'',photos:[],controls:{profileLike:control('Like')}});
  for(const stable of [false,true]){
   let moves=0;const next=wheelBumbleCard({screenKey:'next',identity:'next',name:'Next'});
-  const x=await managedBumbleWheel(footer,y=>{moves++;y.set(next)});
+  const x=await managedBumbleWheel(footer,y=>{moves++;y.set(moves===3?next:wheelBumbleCard({screenKey:'middle-'+moves,identity:null,name:'',photos:[],controls:{}}))});
   const guard=x.c.lastAction={kind:'like',identity:'original',name:'Original',issued:true,runId:'wheel-run',count:29,sessionEndsAt:null};
   x.c.verificationProgress.count=28;x.c.nextFeedRefreshAt=Date.now()+300000;
-  const hierarchy=x.android.hierarchy;let seen=0;
-  x.android.hierarchy=async()=>{const h=await hierarchy();if(h.xml===next&&++seen===1&&!stable)x.set({...next,identity:'different'});return h};
+  const hierarchy=x.android.hierarchy;let seen=0,reads=0;
+  x.android.hierarchy=async()=>{
+   reads++;const h=await hierarchy();
+   if(h.xml.screenKey==='next'){
+    assert.equal(x.c.lastAction,guard);assert.equal(x.c.verificationProgress.count,28);
+    if(++seen===1&&!stable)x.set({...next,identity:'different'});
+   }
+   return h;
+  };
   assert.equal(await x.c.reconcilePending(guard,x.c.token(),()=>true),stable);
-  assert.equal(moves,1);assert.equal(x.c.lastAction,stable?null:guard);assert.equal(x.c.verificationProgress.count,stable?29:28);
+  assert.equal(moves,3);assert.equal(reads,2*moves+2,'one fresh read before each managed wheel, one after, then independent confirmation');
+  assert.equal(seen,2);assert.equal(x.c.lastAction,stable?null:guard);assert.equal(x.c.verificationProgress.count,stable?29:28);
   assert.equal(x.c.session.count,29);assert.equal(x.c.reservedCount,29);
-  assert.deepEqual(x.events.filter(e=>typeof e==='object').map(e=>[e.direction,e.amount]),[['down',4]]);
+  assert.deepEqual(x.events.filter(e=>typeof e==='object').map(e=>[e.direction,e.amount]),Array.from({length:3},()=>['down',4]));
+  assert.deepEqual(x.calls,[]);
+ }
+});
+test('managed Bumble pending return rechecks its screen and ownership before every wheel',async()=>{
+ for(const mode of ['overlay','key','point','device','cancel','pending','settings','count']){
+  const footer=wheelBumbleCard({screenKey:'footer',identity:null,name:'',photos:[],controls:{}}),x=await managedBumbleWheel(footer);
+  const guard=x.c.lastAction={kind:'like',identity:'original',name:'Original',issued:true,runId:'wheel-run',count:29,sessionEndsAt:null};
+  x.c.verificationProgress.count=28;
+  const hierarchy=x.android.hierarchy;let reads=0;
+  x.android.hierarchy=async()=>{
+   const h=await hierarchy();if(++reads!==2)return h;
+   if(mode==='overlay')return {...h,xml:{...footer,kind:'blocked',screenKey:'overlay'}};
+   if(mode==='key')return {...h,xml:{...footer,bumbleWheelKey:'b'.repeat(64)}};
+   if(mode==='point')return {...h,xml:{...footer,bumbleWheelPoint:{x:365,y:652}}};
+   if(mode==='device')x.android.serial='emulator-2';
+   if(mode==='cancel')x.c.invalidate('Stopped');
+   if(mode==='pending')guard.createdAt=1;
+   if(mode==='settings')x.c.config.scrollMin++;
+   if(mode==='count')x.c.session.count++;
+   return h;
+  };
+  await assert.rejects(x.c.reconcilePending(guard,x.c.token(),()=>true),/changed|cancel|surface/i,mode);
+  assert.equal(x.events.filter(e=>typeof e==='object').length,0,mode);assert.deepEqual(x.calls,[],mode);
+  assert.equal(x.c.lastAction,guard,mode);assert.equal(x.c.verificationProgress.count,28,mode);assert.equal(x.c.reservedCount,29,mode);
  }
 });
 
