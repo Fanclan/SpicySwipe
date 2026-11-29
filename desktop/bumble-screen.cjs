@@ -107,21 +107,21 @@ function peopleWheel(nodes,context,h){
  const rows=children(list),known=new Set(['encountersGridItem_summaryContainer','encountersGridItem_photoContainer',
   'encountersGridProfile_questionRoot','encountersGridItem_aboutContainer','encountersGridItem_votingContainer'].map(id));
  // Native detail sections can carry a section ID or omit it. Recognize their
- // passive wrapper/heading/chip structure without granting identity or voting controls.
+ // wrapper/heading/detail structure without granting identity or voting controls.
  const passiveDetail=n=>{
   const parts=children(n);
   if(!parts.length)return !n.a.text&&Boolean(n.a['content-desc']);
-  const [icon,first,second]=parts;
-  if(parts.length!==3||label(n)||icon.a.class!==view||label(icon)||
-     [first,second].some(n=>n.a.class!=='android.widget.TextView'||!n.a.text||n.a['content-desc'])||
+  const [icon,...lines]=parts;
+  if(parts.length<2||parts.length>3||label(n)||icon.a.class!==view||label(icon)||
+     lines.some(n=>n.a.class!=='android.widget.TextView'||!n.a.text||n.a['content-desc'])||
      parts.some(n=>children(n).length))return false;
-  const box=b(n),[mark,line1,line2]=parts.map(b);
+  const box=b(n),[mark,...lineBoxes]=parts.map(b);
   if(!box)return n.a.bounds==='[0,0][0,0]'&&parts.every(n=>n.a.bounds==='[0,0][0,0]');
   if(parts.some(n=>{const child=b(n);return child?!contains(box,child):n.a.bounds!=='[0,0][0,0]';}))return false;
-  return (!mark||!line1||right(mark)<=line1.x)&&(!mark||!line2||right(mark)<=line2.x)&&
-   (!line1||!line2||line1.x===line2.x&&bottom(line1)<=line2.y);
+  return lineBoxes.every((line,i)=>!line||(!mark||right(mark)<=line.x)&&
+   (!i||!lineBoxes[i-1]||lineBoxes[i-1].x===line.x&&bottom(lineBoxes[i-1])<=line.y));
  };
- const passiveBody=row=>{
+ const detailBody=row=>{
   if(row.a['resource-id']&&!/^com\.bumble\.app:id\/encountersGridItem_[A-Za-z0-9_]+$/.test(row.a['resource-id']))return false;
   const [outer]=children(row),[inset]=children(outer),panels=children(inset),[decoration,content]=panels;
   const fields=children(content),[heading,...chips]=fields;
@@ -129,13 +129,17 @@ function peopleWheel(nodes,context,h){
      [outer,inset,decoration,content,...chips].some(n=>n?.a.class!==view)||heading?.a.class!=='android.widget.TextView'||
      [decoration,heading].some(n=>children(n).length)||[row,outer,inset,content].some(label)||
      !heading.a.text||heading.a['content-desc']||decoration.a.text||!decoration.a['content-desc']||chips.some(n=>!passiveDetail(n)))return false;
-  if(branch(row).some(n=>!n.enabled||n.a.enabled!=='true'||(n!==row&&n.a['resource-id'])||n.a.hint||
-     ['clickable','focusable','scrollable'].some(k=>n.a[k]!=='false')||n.a.focused==='true'||n.a.selected==='true'))return false;
   const host=b(row),wrapper=b(outer),inner=b(inset);
+  const clipped=host&&wrapper&&host.y===Math.max(wrapper.y,viewport.y)&&bottom(host)===Math.min(bottom(wrapper),bottom(viewport))&&host.height<wrapper.height;
+  const links=new Set(chips.filter(n=>!children(n).length&&(b(n)||clipped&&n.a.bounds==='[0,0][0,0]')&&
+   n.a.clickable==='true'&&n.a.focusable==='true'));
+  if(branch(row).some(n=>!n.enabled||n.a.enabled!=='true'||(n!==row&&n.a['resource-id'])||n.a.hint||
+     ['clickable','focusable'].some(k=>n.a[k]!== (links.has(n)?'true':'false'))||n.a.scrollable!=='false'||
+     n.a.focused==='true'||n.a.selected==='true'))return false;
   if(!wrapper||!inner||wrapper.x!==host.x||wrapper.width!==host.width||
      inner.y!==wrapper.y||inner.height!==wrapper.height||inner.x<=wrapper.x||right(inner)>=right(wrapper)||
      !same(inner,b(decoration))||!same(inner,b(content)))return false;
-  return fields.every(n=>{const box=b(n);return box?contains(inner,box):n.a.bounds==='[0,0][0,0]';});
+  return fields.every(n=>{const box=b(n);return box?contains(inner,box):n.a.bounds==='[0,0][0,0]';})?{linked:links.size>0}:null;
  };
  // These native roles are never navigation targets or exposed action controls.
  // Recognize the observed Block/Report row only to exclude its entire surface.
@@ -160,7 +164,7 @@ function peopleWheel(nodes,context,h){
    ['clickable','focusable','scrollable'].every(k=>n.a[k]==='false')&&n.a.focused!=='true'&&n.a.selected!=='true');
  };
  if(!rows.length)return null;
- const gaps=[],protectedBoxes=[];let edge=viewport.y;
+ const gaps=[],protectedBoxes=[];let edge=viewport.y,linkedDetails=false;
  for(const row of rows){
   const box=b(row),resource=row.a['resource-id']||'',parts=branch(row);
   if(row.a.class!=='androidx.compose.ui.platform.ComposeView'||row.a.clickable!=='false'||!row.enabled||
@@ -173,7 +177,8 @@ function peopleWheel(nodes,context,h){
    const top=Math.max(child.y,viewport.y),end=Math.min(bottom(child),bottom(viewport));
    return end>top&&(child.x<box.x||right(child)>right(box)||top<Math.max(box.y,viewport.y)||end>edge);
   }))return null;
-  if(!resource&&!passiveBody(row)){
+  const detail=(!resource||!known.has(resource)&&resource!==reportId)&&detailBody(row);
+  if(!resource&&!detail){
    // Compose can report a clipped spacer host with children extending below
    // the viewport. Require each passive child's visible part inside the row.
    if(parts.some(n=>{
@@ -183,7 +188,10 @@ function peopleWheel(nodes,context,h){
    }))return null;
    if(box.height>=16&&fullyVisible(row))gaps.push({x:Math.round(box.x+box.width/2),y:Math.round(box.y+box.height/2)});
   }else if(resource===reportId){if(!reportRow(row))return null;}
-  else if(resource&&!known.has(resource)&&!passiveBody(row))return null;
+  else if(resource&&!known.has(resource)&&!detail)return null;
+  // A detail link is never a navigation target. Its entire row is protected,
+  // and this layout requires an independently verified blank gap elsewhere.
+  if(detail?.linked){linkedDetails=true;protectedBoxes.push(box);}
   if(resource===id('encountersGridItem_votingContainer')||resource===reportId)protectedBoxes.push(box);
   for(const n of parts){
    if(n.a.class==='android.widget.Button'||/super.?swipe|compliment|^(?:Like|Not for me|Pass|Send message)$/i.test(label(n))){
@@ -197,12 +205,13 @@ function peopleWheel(nodes,context,h){
   p.y>=Math.max(viewport.y+margin,display.height*.1)&&p.y<=Math.min(bottom(viewport)-margin,display.height*.9)&&
   !protectedBoxes.some(a=>p.x>=a.x-margin&&p.x<=right(a)+margin&&p.y>=a.y-margin&&p.y<=bottom(a)+margin);
  let candidates;
+ gaps.sort((a,c)=>Math.abs(a.y-viewport.y-viewport.height/2)-Math.abs(c.y-viewport.y-viewport.height/2));
  if(surface){
   if(!contains(viewport,surface))return null;
-  candidates=[{x:Math.round(surface.x+surface.width/2),y:Math.round(surface.y+surface.height/2)}];
+  candidates=linkedDetails?gaps.filter(p=>p.x>surface.x&&p.x<right(surface)&&p.y>surface.y&&p.y<bottom(surface)):
+   [{x:Math.round(surface.x+surface.width/2),y:Math.round(surface.y+surface.height/2)}];
  }else{
-  gaps.sort((a,c)=>Math.abs(a.y-viewport.y-viewport.height/2)-Math.abs(c.y-viewport.y-viewport.height/2));
-  candidates=[...gaps,...[.5,.35,.65,.2,.8].flatMap(y=>[.5,.2,.8].map(x=>({x:Math.round(viewport.x+viewport.width*x),y:Math.round(viewport.y+viewport.height*y)})))];
+  candidates=linkedDetails?gaps:[...gaps,...[.5,.35,.65,.2,.8].flatMap(y=>[.5,.2,.8].map(x=>({x:Math.round(viewport.x+viewport.width*x),y:Math.round(viewport.y+viewport.height*y)})))];
  }
  const point=candidates.find(safe);if(!point)return null;
  return {bumbleWheelPoint:point,bumbleWheelKey:hash(['bumble-people-wheel',b(main),b(stack),viewport,top.order,

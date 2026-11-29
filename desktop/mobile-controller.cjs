@@ -10,6 +10,10 @@ const scrollPhotos = new WeakMap();
 const previewPhotos = new WeakMap();
 const dismissibleBumbleScreens=new Set(['chatReminder','promoOffer','feedbackPrompt','matchNotice']);
 const transientRead=new Set(['ANDROID_COMMAND_FAILED','ANDROID_COMMAND_TIMEOUT','ANDROID_DEVICE_UNAVAILABLE','ANDROID_FOREGROUND_UNAVAILABLE','COMMENT_FIELD_UNREADABLE','OCR_TIMEOUT','MOBILE_SCREEN_UNAVAILABLE','MOBILE_SCREEN_CHANGED','MOBILE_REVIEW_INTERRUPTED']);
+// Fixed Android diagnostic labels only; never retain command arguments or messages.
+const recoveryOperations=new Set(['device-list','avd-list','launcher-resolve','app-stop','app-launch','foreground-read','display-read',
+ 'screenshot','hierarchy-dump','hierarchy-read','hierarchy-cleanup','package-list','text-input','key-input','tap','swipe',
+ 'emulator-identity','emulator-stop','boot-status','health-check','android-command']);
 const transientError=(message,code='MOBILE_REVIEW_INTERRUPTED')=>Object.assign(Error(message),{code});
 const delay=(ms,signal)=>new Promise(resolve=>{const done=()=>{clearTimeout(timer);signal?.removeEventListener('abort',done);resolve()};const timer=setTimeout(done,ms);signal?.addEventListener('abort',done,{once:true});if(signal?.aborted)done()});
 const hashDistance=(a,b)=>{if(!a||!b||a.length!==b.length)return Infinity;let n=0;for(let i=0;i<a.length;i++){let x=parseInt(a[i],16)^parseInt(b[i],16);while(x){n+=x&1;x>>=1}}return n};
@@ -72,7 +76,7 @@ class MobileController{
   Object.assign(this,{android,service,platform,changed,random,wait,photoHashes,readEvidence,checkpointStore,recoverDevice,isManagedPhone});this.readFailures=0;this.nextFeedRefreshAt=0;this.nextFeedRetryAt=0;this.nextHomeLaunchAt=0;this.loadingFeedRelaunched=false;this.binding=null;this.reservedCount=0;this.recoveryAttempts=0;this.readScreen=readScreen||require('./mobile-screen.cjs').readScreen;
   this.config=Config.normalize();this.screen=null;this.draft=null;this.selectedPhoto=null;this.selectedPrompt=null;this.queue=Promise.resolve();this.epoch=0;this.busy=false;this.loaded=false;this.loading=null;this.reviewContext=null;this.visible=true;this.lastAction=null;this.openerAttempts=new Set();this.openerArmed=false;this.watchPending=false;this.abort=new AbortController();
   this.resumeRevision=0;this.coldControl=null;this.verificationArmed=false;this.verificationTimer=null;this.verificationQueued=false;this.completionVerification=null;this.verificationProgress=null;
-  this.verificationInstance=randomUUID();this.shuttingDown=false;this.freshVerificationStart=null;
+  this.verificationInstance=randomUUID();this.shuttingDown=false;this.freshVerificationStart=null;this.lastRecovery=null;
   this.session=new Session({random,wait,act:(c,valid,commit,sleep)=>this.enqueue(token=>this.sessionStep(c,valid,commit,sleep,token),{session:true}),changed:()=>this.notify()});
  }
  snapshot(){
@@ -98,7 +102,7 @@ class MobileController{
   if(!hasPendingAction&&!completionVerified&&session.status==='complete'&&!this.storageError)
    reason=verifiedCount===null?'This saved run has no verified action history. Its recorded count is preserved.':
     verifiedCount<session.count?'Some recorded actions remain unverified. The profile budget is exhausted; no replacement Likes will be sent.':reason;
-  return {hasPendingAction,pendingActionToken:this.pendingActionToken(),pendingAgeMs,verificationStatus,completionVerified,verifiedCount,canResetCount:!this.busy&&this.resetCountReady(),pendingSkipOffer:offer?{token:offer.token,name:offer.name,expiresAt:offer.expiresAt}:null,platform:this.platform,resumeEpoch:this.resumeRevision,session,screen:this.screen,config:this.config,draft:this.draft,selectedPhoto:this.selectedPhoto,selectedPrompt:this.selectedPrompt||null,busy:this.busy,openerArmed:this.openerArmed,reason};
+  return {hasPendingAction,pendingActionToken:this.pendingActionToken(),pendingAgeMs,verificationStatus,completionVerified,verifiedCount,canResetCount:!this.busy&&this.resetCountReady(),pendingSkipOffer:offer?{token:offer.token,name:offer.name,expiresAt:offer.expiresAt}:null,platform:this.platform,resumeEpoch:this.resumeRevision,session,screen:this.screen,config:this.config,draft:this.draft,selectedPhoto:this.selectedPhoto,selectedPrompt:this.selectedPrompt||null,busy:this.busy,openerArmed:this.openerArmed,reason,lastRecovery:this.lastRecovery?{...this.lastRecovery}:null};
  }
  pendingActionToken(){return this.lastAction?createHash('sha256').update(JSON.stringify([this.verificationInstance,this.lastAction,this.binding])).digest('hex'):null}
  canRestoreVerification(){return this.loaded&&!this.shuttingDown&&this.verificationArmed&&!this.storageError&&Boolean(this.checkpointStore&&this.lastAction&&this.binding?.serial)&&
@@ -810,6 +814,10 @@ class MobileController{
     return {retryAfter:30000,phase:'waiting for another profile'};
    }
    if(!transientRead.has(error.code))throw error;
+   // Historical for this controller process, including across successful reads.
+   // Deliberately absent from checkpoints and independent of retry decisions.
+   const at=this.session.now(),operation=error.diagnostics?.operation;
+   if(Number.isFinite(at)&&at>=0)this.lastRecovery={at,code:error.code,...(recoveryOperations.has(operation)?{operation}:{})};
    const failures=++this.readFailures,retryAfter=Math.min(60000,5000*2**Math.min(failures-1,4));
    this.reason='Recovering the device screen; no profile action is being retried.';
    if(failures<=2)return {retryAfter,phase:'recovering screen'};
