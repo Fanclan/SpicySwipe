@@ -134,6 +134,38 @@ test('Bumble wheel recognizes the native resource-less passive body separately f
   edit('[72,685][575,763]',tag=>tag.replace('[72,685][575,763]','[0,685][720,763]')),
  ]){assert.notEqual(bad,xml);const rejected=read(bad);assert.ok(!rejected.bumbleWheelKey);assert.ok(!rejected.bumbleWheelPoint);}
 });
+test('Bumble wheel accepts native section IDs only through the existing passive body structure',()=>{
+ const xml=wheelFixture('bumble-people-wheel-languages.xml');
+ const variants=[xml,xml.replace('encountersGridItem_languagesContainer','encountersGridItem_optionalDetailContainer'),
+  xml.replace('resource-id="com.bumble.app:id/encountersGridItem_languagesContainer"','resource-id=""')];
+ let key;
+ for(const source of variants){
+  const s=read(source);
+  assert.equal(s.kind,'profile');assert.equal(s.actionStrategy,'footer');
+  assert.equal(s.identity,null);assert.equal(s.name,'');assert.equal(s.profileDiscriminator,null);
+  assert.ok(Object.values(s.controls).every(v=>!v));assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);
+  assert.deepEqual(s.bumbleWheelPoint,{x:360,y:512},'the owned spacer below the passive section remains the wheel point');
+  if(key)assert.equal(s.bumbleWheelKey,key);key=s.bumbleWheelKey;
+ }
+ const edit=(box,change)=>xml.replace(/<node\b[^>]*>/g,tag=>tag.includes('bounds="'+box+'"')?change(tag):tag);
+ for(const bad of [
+  xml.replace('com.bumble.app:id/encountersGridItem_languagesContainer','com.bumble.app:id/unrelated_control'),
+  xml.replace('com.bumble.app:id/encountersGridItem_languagesContainer','other.app:id/encountersGridItem_languagesContainer'),
+  wheelEdit(xml,'encountersGridItem_languagesContainer',tag=>tag.replace('clickable="false"','clickable="true"')),
+  edit('[72,386][252,464]',tag=>tag.replace('clickable="false"','clickable="true"')),
+  edit('[72,325][239,370]',tag=>tag.replace('focusable="false"','focusable="true"')),
+  edit('[72,386][252,464]',tag=>tag.replace('scrollable="false"','scrollable="true"')),
+  edit('[72,386][252,464]',tag=>tag.replace('android.view.View','android.widget.EditText')),
+  edit('[72,386][252,464]',tag=>tag.replace('android.view.View','android.widget.Button')),
+  edit('[72,386][252,464]',tag=>tag.replace('android.view.View','androidx.recyclerview.widget.RecyclerView')),
+  edit('[72,325][239,370]',tag=>tag.replace('hint=""','hint="Message"')),
+  edit('[72,386][252,464]',tag=>tag.replace('resource-id=""','resource-id="com.bumble.app:id/encountersGridItem_other"')),
+  edit('[72,386][252,464]',tag=>tag.replace('[72,386][252,464]','[0,386][720,464]')),
+  edit('[40,309][680,496]',tag=>tag.replace('[40,309][680,496]','[40,277][680,528]')),
+  xml.replace('selected="true"','selected="false"'),
+  xml.replace('</hierarchy>','<node package="com.bumble.app" class="android.view.View" enabled="true" clickable="true" bounds="[16,176][704,1099]" text="Unknown action" /></hierarchy>'),
+ ]){assert.notEqual(bad,xml);const rejected=read(bad);assert.ok(!rejected.bumbleWheelKey);assert.ok(!rejected.bumbleWheelPoint);}
+});
 test('Bumble wheel accepts the native passive icon and two-line detail row above a clipped footer',()=>{
  const xml=wheelFixture('bumble-wheel-sequence/17.xml'),s=read(xml);
  assert.equal(s.kind,'profile');assert.equal(s.identity,null);assert.equal(s.profileDiscriminator,null);

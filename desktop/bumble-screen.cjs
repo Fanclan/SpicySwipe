@@ -106,8 +106,8 @@ function peopleWheel(nodes,context,h){
  const reportId=id('encountersGridItem_blockReportContainerV2');
  const rows=children(list),known=new Set(['encountersGridItem_summaryContainer','encountersGridItem_photoContainer',
   'encountersGridProfile_questionRoot','encountersGridItem_aboutContainer','encountersGridItem_votingContainer'].map(id));
- // Native detail sections can omit their resource ID. Recognize their passive
- // wrapper/heading/chip structure without treating content as identity or input.
+ // Native detail sections can carry a section ID or omit it. Recognize their
+ // passive wrapper/heading/chip structure without granting identity or voting controls.
  const passiveDetail=n=>{
   const parts=children(n);
   if(!parts.length)return !n.a.text&&Boolean(n.a['content-desc']);
@@ -122,13 +122,14 @@ function peopleWheel(nodes,context,h){
    (!line1||!line2||line1.x===line2.x&&bottom(line1)<=line2.y);
  };
  const passiveBody=row=>{
+  if(row.a['resource-id']&&!/^com\.bumble\.app:id\/encountersGridItem_[A-Za-z0-9_]+$/.test(row.a['resource-id']))return false;
   const [outer]=children(row),[inset]=children(outer),panels=children(inset),[decoration,content]=panels;
   const fields=children(content),[heading,...chips]=fields;
   if(children(row).length!==1||children(outer).length!==1||panels.length!==2||chips.length<1||
      [outer,inset,decoration,content,...chips].some(n=>n?.a.class!==view)||heading?.a.class!=='android.widget.TextView'||
      [decoration,heading].some(n=>children(n).length)||[row,outer,inset,content].some(label)||
      !heading.a.text||heading.a['content-desc']||decoration.a.text||!decoration.a['content-desc']||chips.some(n=>!passiveDetail(n)))return false;
-  if(branch(row).some(n=>!n.enabled||n.a.enabled!=='true'||n.a['resource-id']||n.a.hint||
+  if(branch(row).some(n=>!n.enabled||n.a.enabled!=='true'||(n!==row&&n.a['resource-id'])||n.a.hint||
      ['clickable','focusable','scrollable'].some(k=>n.a[k]!=='false')||n.a.focused==='true'||n.a.selected==='true'))return false;
   const host=b(row),wrapper=b(outer),inner=b(inset);
   if(!wrapper||!inner||wrapper.x!==host.x||wrapper.width!==host.width||
@@ -182,7 +183,7 @@ function peopleWheel(nodes,context,h){
    }))return null;
    if(box.height>=16&&fullyVisible(row))gaps.push({x:Math.round(box.x+box.width/2),y:Math.round(box.y+box.height/2)});
   }else if(resource===reportId){if(!reportRow(row))return null;}
-  else if(resource&&!known.has(resource))return null;
+  else if(resource&&!known.has(resource)&&!passiveBody(row))return null;
   if(resource===id('encountersGridItem_votingContainer')||resource===reportId)protectedBoxes.push(box);
   for(const n of parts){
    if(n.a.class==='android.widget.Button'||/super.?swipe|compliment|^(?:Like|Not for me|Pass|Send message)$/i.test(label(n))){
