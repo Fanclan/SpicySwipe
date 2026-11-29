@@ -408,6 +408,73 @@ function savedMobileRun(allowBackground=true){
  saved.pendingAction={kind:'like',identity:'original',name:'Example'};
  return saved;
 }
+const freshGuard=snapshot=>({expectedStatus:'idle',expectedRunId:null,expectedCount:0,expectedResumeEpoch:snapshot.resumeEpoch});
+test('a guarded fresh mobile start creates one new zero-count run from the reviewed idle state',async t=>{
+ const x=setup();x.c.session.wait=()=>new Promise(()=>{});t.after(()=>x.c.request('stop'));
+ const before=await x.c.request('status'),guard=freshGuard(before);
+ const started=await x.c.request('start',{freshRunGuard:guard});
+ assert.equal(started.session.status,'running');assert.equal(started.session.count,0);assert.ok(started.session.runId);
+ assert.equal(started.verifiedCount,0);assert.deepEqual(x.calls.filter(v=>v==='tap'||v?.fraction),[]);
+ await assert.rejects(x.c.request('start',{freshRunGuard:guard}),/fresh|changed|idle/i);
+ assert.equal(x.c.session.runId,started.session.runId);assert.equal(x.calls.filter(v=>v?.kind==='session').length,1);
+});
+test('a fresh mobile guard cannot adopt a paused old run or a pending zero-count reservation',async t=>{
+ for(const pending of [false,true]){
+  const x=setup();x.c.session.wait=()=>new Promise(()=>{});t.after(()=>x.c.request('stop'));await x.c.request('status');
+  if(pending)x.c.lastAction={name:'Previous',identity:'old'};
+  else{Object.assign(x.c.session,{status:'paused',runId:'existing-run',count:100,endsAt:Date.now()+60000});x.c.reservedCount=100;}
+  const before=x.c.checkpoint();
+  await assert.rejects(x.c.request('start',{freshRunGuard:freshGuard(x.c.snapshot())}),/fresh|changed|idle|pending/i);
+  assert.deepEqual(x.c.checkpoint(),before);assert.deepEqual(x.calls,[]);
+ }
+});
+test('invalid fresh mobile guards reject before joining a blocked controller queue',async t=>{
+ const x=setup();x.c.session.wait=()=>new Promise(()=>{});await x.c.request('status');
+ const gate=deferred();x.c.queue=gate.promise;t.after(async()=>{gate.resolve();await x.c.request('stop')});
+ const malformed={...freshGuard(x.c.snapshot()),expectedCount:1};let rejected=false,rejection;
+ const attempted=x.c.request('start',{freshRunGuard:malformed}).catch(error=>{rejected=true;rejection=error});
+ await new Promise(r=>setImmediate(r));assert.equal(rejected,true);gate.resolve();await attempted;
+ assert.match(rejection.message,/fresh|guard|idle/i);
+ assert.equal(x.c.session.runId,null);assert.deepEqual(x.calls,[]);
+});
+test('fresh mobile guards reject malformed receipts and stale idle epochs without changing the run',async()=>{
+ const x=setup();await x.c.request('status');const receipt=freshGuard(x.c.snapshot());
+ for(const guard of [null,[],{}, {...receipt,expectedStatus:'paused'},{...receipt,expectedRunId:'prior'},
+  {...receipt,expectedCount:1},{...receipt,expectedResumeEpoch:-1},{...receipt,expectedResumeEpoch:1.5},
+  {...receipt,expectedResumeEpoch:Number.MAX_SAFE_INTEGER+1}]){
+  await assert.rejects(x.c.request('start',{freshRunGuard:guard}),/fresh.*guard/i);
+ }
+ await assert.rejects(x.c.request('start',{freshRunGuard:receipt,resumeRunId:'prior'}),/fresh.*guard/i);
+ await x.c.request('pause');const before=x.c.checkpoint();
+ await assert.rejects(x.c.request('start',{freshRunGuard:receipt}),/fresh.*changed/i);
+ assert.deepEqual(x.c.checkpoint(),before);assert.equal(x.c.session.runId,null);assert.deepEqual(x.calls,[]);
+});
+test('guarded fresh start cannot resume a run that changes while its native read is awaited',async t=>{
+ const x=setup();x.c.session.wait=()=>new Promise(()=>{});t.after(()=>x.c.request('stop'));await x.c.request('status');
+ const guard=freshGuard(x.c.snapshot());
+ x.android.hierarchy=async()=>{Object.assign(x.c.session,{status:'paused',runId:'arrived-during-read',count:100,endsAt:Date.now()+60000});x.c.reservedCount=100;return {xml:screen(),foreground:'co.hinge.app'}};
+ await assert.rejects(x.c.request('start',{freshRunGuard:guard}),/fresh|changed|idle/i);
+ assert.equal(x.c.session.status,'paused');assert.equal(x.c.session.runId,'arrived-during-read');assert.equal(x.c.session.count,100);assert.deepEqual(x.calls,[]);
+});
+test('Pause, Stop and device invalidation during guarded fresh preparation cancel without a new run',async t=>{
+ for(const action of ['pause','stop','device']){
+  const x=setup();x.c.session.wait=()=>new Promise(()=>{});t.after(()=>x.c.request('stop'));await x.c.request('status');
+  const gate=deferred(),service=x.c.service.request;x.c.service.request=async(...args)=>{if(args[0]==='load')await gate.promise;return service(...args)};
+  const starting=x.c.request('start',{freshRunGuard:freshGuard(x.c.snapshot())});await new Promise(r=>setImmediate(r));
+  if(action==='device')x.c.invalidate('Device changed.');else await x.c.request(action);
+  gate.resolve();await assert.rejects(starting,/cancel|changed|fresh/i);
+  assert.equal(x.c.session.runId,null);assert.equal(x.c.session.count,0);assert.deepEqual(x.calls,[]);
+ }
+});
+test('a queued guarded fresh start cannot replace another start that wins preparation',async t=>{
+ const x=setup();x.c.session.wait=()=>new Promise(()=>{});t.after(()=>x.c.request('stop'));await x.c.request('status');
+ const guard=freshGuard(x.c.snapshot()),gate=deferred(),service=x.c.service.request;let held=false;
+ x.c.service.request=async(...args)=>{if(args[0]==='load'&&!held){held=true;await gate.promise}return service(...args)};
+ const first=x.c.request('start');await new Promise(r=>setImmediate(r));
+ const second=x.c.request('start',{freshRunGuard:guard}),rejected=assert.rejects(second,/fresh|changed|idle|running/i);
+ gate.resolve();const winner=await first;await rejected;
+ assert.equal(x.c.session.runId,winner.session.runId);assert.equal(x.c.session.count,0);assert.equal(x.calls.filter(v=>v?.kind==='session').length,1);assert.ok(!x.calls.includes('tap'));
+});
 
 test('a passive first mobile status preserves the original file, while each explicit Pause replaces it',async t=>{
  const fs=require('node:fs'),os=require('node:os'),path=require('node:path');

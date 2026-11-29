@@ -1712,6 +1712,18 @@ class MobileController{
    return this.snapshot();
   }
   const guarded=action==='start'&&Object.hasOwn(data??{},'resumeRunId');
+  const freshGuarded=action==='start'&&Object.hasOwn(data??{},'freshRunGuard'),freshGuard=data?.freshRunGuard;
+  if(freshGuarded&&(guarded||!freshGuard||typeof freshGuard!=='object'||Array.isArray(freshGuard)||
+     freshGuard.expectedStatus!=='idle'||freshGuard.expectedRunId!==null||freshGuard.expectedCount!==0||
+     !Number.isSafeInteger(freshGuard.expectedResumeEpoch)||freshGuard.expectedResumeEpoch<0))throw Error('Invalid fresh-run guard.');
+  const freshResumeEpoch=freshGuarded?freshGuard.expectedResumeEpoch:null;
+  const assertFreshStart=()=>{
+   if(freshGuarded&&(!this.loaded||this.session.status!=='idle'||this.session.runId!==null||this.session.count!==0||
+      this.reservedCount!==0||this.lastAction||this.resumeRevision!==freshResumeEpoch))
+    throw Error('The observed fresh-start state changed. Read the idle zero-count session again.');
+  };
+  const freshStartValid=()=>{assertFreshStart();return true};
+  assertFreshStart();
   if(guarded&&(typeof data.resumeRunId!=='string'||!data.resumeRunId.trim()))throw Error('A valid resume run ID is required.');
   if(action==='start'&&Object.hasOwn(data??{},'expectedResumeEpoch')&&
      (!guarded||!Number.isSafeInteger(data.expectedResumeEpoch)||data.expectedResumeEpoch<0))throw Error('Invalid expected resume epoch.');
@@ -1727,7 +1739,7 @@ class MobileController{
   if(alreadyRunning?.())return this.snapshot();
   const manual=['review','act','generate','insert','send'].includes(action);
   const assertOwnership=()=>{if(manual&&this.session.status==='running')throw Error('Pause the running session before manual mobile actions.');};assertOwnership();
-  return this.enqueue(async t=>{assertOwnership();await this.load(t);if(action==='context'){await this.read(t);return this.snapshot()}
+  return this.enqueue(async t=>{assertOwnership();await this.load(t);assertFreshStart();if(action==='context'){await this.read(t);return this.snapshot()}
    if(action==='config'){
     if(this.session.status==='running')throw Error('Pause the session before editing its settings.');
     const next=Config.normalize(data,this.config);
@@ -1750,7 +1762,7 @@ class MobileController{
     if(alreadyRunning?.())return this.snapshot();
     if(session.status==='complete'&&this.lastAction)throw Error('The final action remains unconfirmed. Verify it before starting another run.');
     if(this.busy&&session.status==='running')throw Error('Session is already running.');
-    await this.consent(t);await this.verifyBinding(t);
+    await this.consent(t);assertFreshStart();await this.verifyBinding(t);assertFreshStart();
     const resuming=['error','paused'].includes(session.status);
     if(session.status==='error')session.restore(this.checkpoint().session);
     if(resuming&&(session.timeExpired()||session.reachedProfileLimit())){
@@ -1758,18 +1770,18 @@ class MobileController{
      if(guarded)throw Error('The requested run has already reached its limit.');
      return this.snapshot();
     }
-    let s=await this.read(t);
+    let s=await this.read(t);assertFreshStart();
     if(this.platform==='hinge'&&s.kind==='accountLimit')throw Error(s.reason);
     if(this.platform==='bumble'){
-     s=await this.dismissBumbleReminder(s,t);
+     s=await this.dismissBumbleReminder(s,t,freshStartValid);assertFreshStart();
      if(!['profile','empty'].includes(s.kind))throw Error(s.reason||'Open Bumble People first.');
      if(this.config.mode!=='like')throw Error('Bumble comments are not verified. Choose plain Likes.');
     }else if(!['empty','feedError'].includes(s.kind)&&!(s.kind==='feedLoading'&&this.isManagedPhone(this.binding))&&
              !this.resumableLike(s)&&!this.refreshablePhotoForm(s)&&!(resuming&&this.heldReviewEndpoint(s,t))){
-     s=await this.identifyProfile(s,t);this.supported(s,['profile']);
+     s=await this.identifyProfile(s,t,freshStartValid);assertFreshStart();this.supported(s,['profile']);
     }
     if(!this.visible&&!this.config.swipe.allowBackground)throw Error('Show the app before starting this session.');
-    this.assert(t);if(alreadyRunning?.())return this.snapshot();
+    this.assert(t);assertFreshStart();if(alreadyRunning?.())return this.snapshot();
     if(session.status!=='paused'){this.reservedCount=0;this.recoveryAttempts=0;this.readFailures=0;}
     const freshRun=session.status!=='paused';
     this.verificationArmed=true;this.assert(t);
