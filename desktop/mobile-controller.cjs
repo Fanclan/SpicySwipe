@@ -1331,7 +1331,9 @@ class MobileController{
   for(let i=0;i<moveLimit&&!s.identity;i++){
    this.assert(t,valid);
    let wheel=null;
-   if(requireReviewSurface&&!s.reviewScrollSurface&&this.identityWheelRoute(s)){
+   if(!s.reviewScrollSurface&&this.identityWheelRoute(s)){
+    // Ordinary discovery cannot replenish navigation spent by an unresolved rejection.
+    if(!requireReviewSurface&&this.scopedPhotoRejection(t)?.attempted)throw alternativeUnavailable();
     await this.verifyBinding(t);const before=await this.fresh(s,t,valid);this.assert(t,valid);
     if(before.reviewScrollSurface||!this.identityWheelRoute(before)||before.name!==name||
        !isDeepStrictEqual(before.reviewWheelPoint,s.reviewWheelPoint)||!isDeepStrictEqual(before.reviewScrollFrame,s.reviewScrollFrame))

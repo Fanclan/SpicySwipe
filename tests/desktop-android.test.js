@@ -24,6 +24,7 @@ for (const scenario of ['home','other activity','dialog','in-package dialog','pe
       if(args.includes('android.intent.category.HOME'))return scenario==='unresolved'?'No activity found':launcherPackage+'/.NexusLauncherActivity';
       if(args.includes('resolve-activity'))return scenario==='wrong app'?'different.app/.Main':'co.hinge.app/.MainActivity';
       if(args.includes('window')){
+        if(args.at(-1)!=='window')return 'WINDOW MANAGER WINDOWS\n';
         if(scenario==='canceled')valid=false;
         if(scenario==='other activity')return homeWindows(launcherPackage+'/.SettingsActivity');
         if(scenario==='permission dialog')return homeWindows('com.android.permissioncontroller/.permission.ui.GrantPermissionsActivity');
@@ -648,6 +649,7 @@ test('Bumble viewer Back requires exact resumed and focused base activity before
    if(args.includes('activities'))return 'mResumedActivity: ActivityRecord{abcdef u0 '+(mode==='resumed-other'?main:viewer)+' t59}\n'+
     (mode==='ambiguous'?'topResumedActivity=ActivityRecord{aaa u0 '+main+' t59}':'');
    if(args.includes('window')){
+    if(args.at(-1)!=='window')return 'WINDOW MANAGER WINDOWS\n';
     if(mode==='cancel')valid=false;
     const focused=mode==='main'?main:viewer;
     return homeWindows(focused,mode==='dialog'?'APPLICATION_ATTACHED_DIALOG':'BASE_APPLICATION').replace(launcher+' t16',focused+' t59');
@@ -662,5 +664,119 @@ test('Bumble viewer Back requires exact resumed and focused base activity before
   const inputs=f.calls.filter(call=>call.args.includes('input'));
   assert.equal(inputs.length,['viewer','lost'].includes(mode)?1:0,mode);
   if(inputs.length)assert.deepEqual(inputs[0].args.slice(-3),['input','keyevent','4']);
+ }
+});
+
+const managedBinding={serial:'emulator-5554',avd:'SpicySwipe_Phone_API_36',bootId:'12345678-1234-4234-9234-123456789abc'};
+function systemUiWindows(underlying=launcher){
+ return ['mCurrentFocus=Window{abc123 u0 Application Not Responding: com.android.systemui}',
+  'mFocusedApp=ActivityRecord{ef456 u0 '+underlying+' t16}',
+  'Window #5 Window{abc123 u0 Application Not Responding: com.android.systemui}:',
+  ' mDisplayId=0 mSession=Session{123 655:1000}',
+  ' mOwnerUid=1000 showForAllUsers=true package=android appop=SYSTEM_ALERT_WINDOW',
+  ' mAttrs={(0,0)(wrapxwrap) ty=SYSTEM_ALERT fmt=TRANSLUCENT',
+  '  pfl=SHOW_FOR_ALL_USERS SYSTEM_ERROR}',
+  ' mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false',
+  ' Surface: shown=true isOnScreen=true',
+  ' isVisible=true'].join('\n');
+}
+async function managedStartupFixture(t){
+ const f=fixture(t);await f.android.select(managedBinding.serial);
+ let window=systemUiWindows(),xml=fs.readFileSync(path.join(__dirname,'fixtures/mobile/managed-system-ui-anr.xml'),'utf8');
+ let boot=managedBinding.bootId,avd=managedBinding.avd,windows=0,hierarchies=0,hook=()=>{},width=720;
+ f.setHandler(args=>{
+  hook(args);
+  if(args.includes('getprop'))return '1';if(args.includes('name'))return avd+'\nOK';
+  if(args.at(-1)==='/proc/sys/kernel/random/boot_id')return boot;
+  if(args.includes('window')){windows++;return args.at(-1)==='window'?window:'WINDOW MANAGER WINDOWS\n';}
+  if(args.includes('uiautomator')){hierarchies++;return 'UI hierarchy dumped';}
+  if(args.includes('cat'))return xml;
+  if(args.includes('dumpsys')&&args.at(-1)==='input')return 'Viewport INTERNAL: displayId=0, logicalFrame=[0, 0, '+width+', 1280], isActive=[1]';
+ });
+ return {...f,setWindow:value=>window=value,setXml:value=>xml=value,setBoot:value=>boot=value,setAvd:value=>avd=value,
+  setHook:value=>hook=value,setWidth:value=>width=value,window:()=>window,xml:()=>xml,windows:()=>windows,hierarchies:()=>hierarchies};
+}
+test('managed startup requires a stable boot and focused base app, leaving all dialogs untouched',async t=>{
+ for(const mode of ['app','dialog','hidden','unknown','stale-window','stale-boot']){
+  const f=await managedStartupFixture(t),app='co.hinge.app/.MainActivity';
+  f.setWindow(homeWindows(app,mode==='dialog'?'APPLICATION_ATTACHED_DIALOG':'BASE_APPLICATION').replace(launcher+' t16',app+' t16')+
+   '\n mDisplayId=0 mOwnerUid=10123 package=co.hinge.app\n mHasSurface=true isReadyForDisplay()=true\n Surface: shown=true isOnScreen=true\n isVisible='+(mode==='hidden'?'false':'true'));
+  if(mode==='unknown')f.setWindow(homeWindows());
+  f.setHook(args=>{
+   if(mode==='stale-window'&&args.at(-1)==='window'&&f.windows()===1)f.setWindow(homeWindows());
+   if(mode==='stale-boot'&&args.at(-1)==='window')f.setBoot('ffffffff-ffff-4fff-9fff-ffffffffffff');
+  });
+  const state=await f.android.managedStartupState({...managedBinding},'co.hinge.app',()=>true).catch(()=>({ready:false,systemUi:null}));
+  assert.equal(state.ready,mode==='app',mode);assert.equal(state.systemUi,null,mode);
+  assert.equal(f.calls.filter(c=>c.args.includes('input')&&!c.args.includes('dumpsys')).length,0);
+ }
+});
+test('managed startup exposes manual attention only for a stable visible foreign base application',async t=>{
+ for(const mode of ['attention','dialog','hidden','wrong-package','changed-focus','launcher','android','system-ui']){
+  const f=await managedStartupFixture(t),component=mode==='launcher'?launcher:mode==='android'?'android/.Main':mode==='system-ui'?'com.android.systemui/.Main':'com.google.android.gms/.auth.LoginActivity';
+  f.setWindow(homeWindows(component,mode==='dialog'?'APPLICATION_ATTACHED_DIALOG':'BASE_APPLICATION').replace(launcher+' t16',component+' t16')+
+   '\n mDisplayId=0 mOwnerUid=10123 package='+ (mode==='wrong-package'?'other.app':component.split('/')[0])+
+   '\n mHasSurface=true isReadyForDisplay()=true\n Surface: shown=true isOnScreen=true\n isVisible='+(mode==='hidden'?'false':'true'));
+  if(mode==='changed-focus')f.setHook(args=>{if(args.at(-1)==='window'&&f.windows()===1)f.setWindow(homeWindows());});
+  const state=await f.android.managedStartupState({...managedBinding},'co.hinge.app',()=>true);
+  assert.equal(state.ready,false);assert.equal(state.systemUi,null);assert.equal(Boolean(state.attention),mode==='attention',mode);
+  assert.equal(f.calls.filter(c=>c.args.includes('tap')||c.args.includes('keyevent')).length,0);
+ }
+});
+test('managed startup recognizes only the visible owned System UI window and fresh exact native dialog',async t=>{
+ for(const mode of ['known','target-underlying','wrong-owner','wrong-display','hidden','not-ready','not-shown','wrong-type','not-system-error','unknown-underlying','duplicate-focus','changed-token','changed-xml']){
+  const f=await managedStartupFixture(t);
+  if(mode==='target-underlying')f.setWindow(systemUiWindows('co.hinge.app/.MainActivity'));
+  const edits={'wrong-owner':['mOwnerUid=1000','mOwnerUid=10001'],'wrong-display':['mDisplayId=0','mDisplayId=1'],
+   hidden:['isVisible=true','isVisible=false'],'not-ready':['isReadyForDisplay()=true','isReadyForDisplay()=false'],
+   'not-shown':['shown=true','shown=false'],'wrong-type':['ty=SYSTEM_ALERT','ty=APPLICATION_ATTACHED_DIALOG'],
+   'not-system-error':['SYSTEM_ERROR','OTHER_FLAG'],'unknown-underlying':[launcher,'unknown.app/.MainActivity']};
+  if(edits[mode])f.setWindow(f.window().replace(...edits[mode]));
+  if(mode==='duplicate-focus')f.setWindow(f.window()+'\nmCurrentFocus=Window{aa u0 Other}');
+  if(mode==='changed-xml')f.setXml(f.xml().replace('Wait','Close everything'));
+  if(mode==='changed-token')f.setHook(args=>{if(args.includes('uiautomator'))f.setWindow(f.window().replaceAll('abc123','def456'));});
+  const state=await f.android.managedStartupState({...managedBinding},'co.hinge.app',()=>true);
+  assert.equal(state.ready,false,mode);assert.equal(Boolean(state.systemUi),['known','target-underlying'].includes(mode),mode);
+  if(state.systemUi){assert.match(state.systemUi.key,/^[a-f0-9]{64}$/);assert.ok(f.hierarchies()>0);assert.ok(f.windows()>=2);}
+  assert.equal(f.calls.filter(c=>c.args.includes('tap')||c.args.includes('keyevent')).length,0);
+ }
+});
+test('managed startup refuses stale canonical binding and canceled observations before reserving input',async t=>{
+ for(const mode of ['serial','avd','boot','malformed','package','input-epoch','selection','not-current']){
+  const f=await managedStartupFixture(t),binding={...managedBinding};let valid=true;
+  if(mode==='serial')binding.serial='emulator-5558';if(mode==='avd')binding.avd='other';
+  if(mode==='boot')f.setBoot('ffffffff-ffff-4fff-9fff-ffffffffffff');if(mode==='malformed')binding.bootId='not-a-uuid';
+  if(['input-epoch','selection','not-current'].includes(mode))f.setHook(args=>{if(args.includes('uiautomator')){
+   if(mode==='input-epoch')f.android.cancelInput();if(mode==='selection')f.android.serial='emulator-5556';if(mode==='not-current')valid=false;
+  }});
+  const result=await f.android.managedStartupState(binding,mode==='package'?'other.app':'co.hinge.app',()=>valid).catch(()=>null);
+  assert.ok(!result?.ready&&!result?.systemUi,mode);assert.equal(f.calls.filter(c=>c.args.includes('tap')).length,0);
+ }
+});
+test('managed System UI Wait requires a fresh marker and synchronous reservation before one guarded input',async t=>{
+ for(const mode of ['wait','different-marker','outside-display','changed-boot','changed-final-focus','unknown-window','false','async','storage','cancel','binding','lost']){
+  const f=await managedStartupFixture(t),binding={...managedBinding};let reservations=0,boots=0;
+  const key=require('../desktop/managed-phone.cjs').knownSystemUiWait(f.xml()).key;
+  if(mode==='unknown-window')f.setWindow(homeWindows());
+  if(mode==='outside-display')f.setWidth(600);
+  f.setHook(args=>{
+   if(mode==='changed-boot'&&args.includes('uiautomator'))f.setBoot('ffffffff-ffff-4fff-9fff-ffffffffffff');
+   if(mode==='changed-final-focus'&&args.at(-1)==='/proc/sys/kernel/random/boot_id'&&++boots===2)f.setWindow(homeWindows());
+   if(args.includes('tap')){
+    assert.equal(reservations,1);assert.deepEqual(args.slice(-3),['tap','360','740']);
+    if(mode==='lost')throw Object.assign(Error('lost acknowledgment'),{code:1});
+   }
+  });
+  const operation=f.android.waitForManagedSystemUi(binding,'co.hinge.app',mode==='different-marker'?'f'.repeat(64):key,()=>true,()=>{
+   reservations++;if(mode==='storage')throw Error('reservation save failed');
+   if(mode==='false')return false;if(mode==='async')return Promise.resolve(true);
+   if(mode==='cancel')f.android.cancelInput();if(mode==='binding')binding.bootId='ffffffff-ffff-4fff-9fff-ffffffffffff';
+   return true;
+  });
+  if(['changed-boot','storage','cancel','binding','lost'].includes(mode))await assert.rejects(operation,undefined,mode);
+  else assert.equal(await operation,mode==='wait',mode);
+  const inputs=f.calls.filter(c=>c.args.includes('tap')||c.args.includes('keyevent')||c.args.includes('swipe'));
+  assert.equal(inputs.length,['wait','lost'].includes(mode)?1:0,mode);
+  if(['different-marker','outside-display','changed-boot','changed-final-focus','unknown-window'].includes(mode))assert.equal(reservations,0,mode);
  }
 });

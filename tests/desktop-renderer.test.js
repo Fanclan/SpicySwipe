@@ -450,6 +450,47 @@ test('web ignores a late Hinge boot response after switching to Bumble', async t
   assert.equal(f.w.document.querySelector('#devices-dialog').open, false);
 });
 
+test('web exposes a sign-in handoff for manual setup and rechecks app readiness before Start',async t=>{
+ let appReady=false;
+ const f=await fixture(t,{web:true,seamless:true,status:webAndroidStatus,
+  prepare:()=>({ready:appReady,previewReady:!appReady,phase:appReady?'app':'attention',serial:'emulator-5554',needsInstall:false,detail:'Check the phone to continue.'}),
+  mobileStatus:()=>loadingContext()});
+ await f.runTimer();
+ assert.equal(f.image.hidden,false,'manual sign-in must remain visible');
+ assert.equal(f.w.document.querySelector('#managed-progress').hidden,true);
+ assert.equal([...f.timers.values()].some(timer=>timer.ms===2500),false,'manual setup must not keep polling boot');
+ await f.tap();assert.ok(f.calls.some(call=>call.action==='android:tap'));
+ const starts=()=>f.calls.filter(call=>call.action==='mobile:request'&&call.data.action==='start');
+ await f.click('[data-mobile="start"]');assert.equal(starts().length,0);
+ assert.match(f.w.document.querySelector('#mobile-automation').textContent,/Check the phone to continue/);
+ assert.equal(f.image.hidden,false);
+ await f.click('[data-platform="tinder"]');await f.click('[data-platform="hinge"]');
+ await f.click('[data-mobile="start"]');assert.equal(starts().length,0,'returning to the tab must preserve the readiness requirement');
+ appReady=true;await f.click('[data-mobile="start"]');assert.equal(starts().length,1);
+ assert.equal(f.calls.filter(call=>call.action==='android:prepareManaged').length,4);
+});
+
+test('web leaves Play services sign-in visible while the managed app still needs installation',async t=>{
+ const f=await fixture(t,{web:true,seamless:true,status:webAndroidStatus,
+  prepare:()=>({ready:false,previewReady:true,phase:'attention',serial:'emulator-5554',needsInstall:true,detail:'Check the phone to continue.'})});
+ await f.runTimer();assert.equal(f.image.hidden,false);
+ assert.equal(f.w.document.querySelector('#phone-install-note').hidden,false);
+ assert.equal(f.w.document.querySelector('#install-app').hidden,false);
+ await f.click('[data-mobile="start"]');
+ assert.equal(f.calls.some(call=>call.action==='mobile:request'&&call.data.action==='start'),false);
+});
+
+test('connecting a custom phone clears a previous managed sign-in readiness requirement',async t=>{
+ const f=await fixture(t,{web:true,seamless:true,
+  status:platform=>webAndroidStatus(platform,{devices:[{id:'emulator-5554',state:'device'},{id:'usb-123',state:'device'}]}),
+  prepare:()=>({ready:false,previewReady:true,phase:'attention',serial:'emulator-5554',needsInstall:false})});
+ f.setInspect(()=>({serial:'usb-123',apps:{hinge:true}}));
+ await f.click('#device-button');f.w.document.querySelector('#serial-select').value='usb-123';await f.click('#select-device');
+ await f.click('[data-mobile="start"]');
+ assert.equal(f.calls.filter(call=>call.action==='android:prepareManaged').length,1,'custom device must not request managed setup');
+ assert.equal(f.calls.filter(call=>call.action==='mobile:request'&&call.data.action==='start').length,1);
+});
+
 test('web honors an offline custom phone until the operator restores the assigned phone', async t => {
   let custom = true;
   const f = await fixture(t, { web: true, seamless: true,

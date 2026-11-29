@@ -8,7 +8,7 @@
  let setupEpoch=0, rememberedSerial='', rememberedAvd='', connectingSetup=null, programmaticDeviceCloses=0, preparingMobile=null;
  const listeners=new Set(), mobileDrafts={}, deviceStates={}, sessionStates={};
  const appName=target=>target==='bumble'?'Bumble':'Hinge';
- let needsInstall=false, installTimer, pendingPlatformChange;
+ let needsInstall=false, phoneNeedsAttention=false, installTimer, pendingPlatformChange;
  const dedicatedAvds={hinge:"SpicySwipe_Phone_API_36",bumble:"SpicySwipe_Bumble_API_36"};
  function notice(message,error=false){const inDialog=$('#devices-dialog').open,el=$(inDialog?'#device-notice':'#notice');el.textContent=message;el.classList.toggle('error',error);el.hidden=false;clearTimeout(toastTimer);if(inDialog){el.scrollIntoView?.({block:'nearest'});return;}toastTimer=setTimeout(()=>el.hidden=true,error?9000:4500);}
  const request=(action,data)=>api.request(action,action.startsWith('android:')||action==='mobile:request'?{...data,platform:data?.platform||platform}:data);
@@ -62,10 +62,10 @@
   try{await request('platform',{platform:next});}finally{if(pendingPlatformChange===revision)pendingPlatformChange=null;}
   if(revision!==setupEpoch)return;
   if(platform!=='tinder')mobileDrafts[platform]=Object.fromEntries(['context','instruction','draft','tone'].map(key=>[key,$('#mobile-'+key).value]));
-  if(platform!=='tinder')deviceStates[platform]={selected,rememberedSerial,rememberedAvd,needsInstall,devicesStatus,installNote:$('#phone-install-note').textContent};
+  if(platform!=='tinder')deviceStates[platform]={selected,rememberedSerial,rememberedAvd,needsInstall,phoneNeedsAttention,devicesStatus,installNote:$('#phone-install-note').textContent};
   platform=next;
   const previous=deviceStates[platform]||{};
-  ({selected=false,rememberedSerial='',rememberedAvd='',needsInstall=false}=previous);
+  ({selected=false,rememberedSerial='',rememberedAvd='',needsInstall=false,phoneNeedsAttention=false}=previous);
   if(api.web){devicesStatus=previous.devicesStatus||null;preparingMobile=null;}
   mobileAutomation.setPlatform(platform);mobileAutomation.setConnected(selected);
   for(const key of ['context','instruction','draft','tone'])$('#mobile-'+key).value=mobileDrafts[platform]?.[key]||(key==='tone'?'friendly':'');
@@ -105,7 +105,13 @@
   while(current()){
    if(api.web&&selected&&needsInstall)throw Error('Finish installing '+appName(target)+' on the phone, then choose Check installation.');
    if(selected&&!preparingMobile&&!connectingDevice&&!bootBusy()){
-
+    if(api.web&&phoneNeedsAttention){
+     const result=await deviceRequest('android:prepareManaged',{platform:target});
+     if(!current())throw Error('Session start canceled.');
+     if(result.serial!==rememberedSerial)throw Error('The selected device changed. Try again.');
+     if(!result.ready||result.needsInstall)throw Error(result.detail||'Check the phone to continue.');
+     phoneNeedsAttention=false;
+    }
     if(!current())throw Error('Session start canceled.');return;
    }
    if(api.web&&!preparingMobile&&!connectingDevice&&!bootBusy())throw Error($('#phone-empty p').textContent);
@@ -195,17 +201,19 @@
    const info=await request('android:inspect',{platform:setup.platform});
    if(!current())return;
    if(info.serial!==serial)throw Error('The selected device changed. Try again.');
-   selected=true;rememberedSerial=serial;
+   selected=true;rememberedSerial=serial;phoneNeedsAttention=false;
    setInstallState(!info.apps?.[setup.platform],'Install '+name+' from Google Play, then choose Check installation.');
   }else{
    const deadline=Date.now()+180000;
    while(current()){
     const result=await request('android:prepareManaged',{platform:setup.platform});
     if(!current())return;
-    if(result.ready){
+    if(result.ready||result.previewReady===true){
      selected=true;rememberedSerial=result.serial;deviceEpoch++;
+     phoneNeedsAttention=!result.ready;
      setInstallState(Boolean(result.needsInstall),result.detail||'Install '+name+' from Google Play.');
      if(result.needsInstall)watchInstallation(setup);
+     if(phoneNeedsAttention)notice(result.detail||'Check the phone to continue.');
      break;
     }
     selected=false;mobileAutomation.setConnected(false);
@@ -364,7 +372,7 @@
    await request('android:select',{serial,platform:setup.platform});if(!current())return;
    const info=await request('android:inspect');if(!current())return;
    if(info.serial!==serial)throw Error('Device selection changed. Choose the intended device again.');
-   selected=true;rememberedSerial=serial;deviceEpoch++;$('#device-label').textContent=info.serial;if(api.web)setInstallState(false,'');
+   selected=true;rememberedSerial=serial;phoneNeedsAttention=false;deviceEpoch++;$('#device-label').textContent=info.serial;if(api.web)setInstallState(false,'');
    closeDevicesProgrammatically();layout();
    if(platform==='tinder'){notice('Device connected. Choose Hinge or Bumble to open it.');return}
    let opened=false;

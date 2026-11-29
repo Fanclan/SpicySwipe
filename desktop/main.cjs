@@ -7,7 +7,7 @@ const {randomUUID} = require('node:crypto');
 const Service = require('./service.cjs');
 const Android = require('./android.cjs');
 const MobileController = require('./mobile-controller.cjs');
-const { phones, usesManagedPhone, ManagedPhone } = require('./managed-phone.cjs');
+const { phones, usesManagedPhone, ManagedPhone, BootRecoveryStore } = require('./managed-phone.cjs');
 const P = require('./policy.cjs');
 const LocationPermission = require('./location-permission.cjs');
 const androidURL = pathToFileURL(path.join(__dirname,'android.html')).href;
@@ -20,7 +20,8 @@ function mobileSession(platform) {
     const device = new Android({sdkRoot:androidPreferences.sdkRoot, graphicsMode:androidPreferences.platforms?.[platform]?.graphicsMode});
     const readLocationReceipt=managedAndroid&&process.env.SPICYSWIPE_ANDROID_CITY_LOCATION
       ? require('../web/managed-city-location.cjs').readReceipt : undefined;
-    mobileSessions.set(platform, {device, managed:new ManagedPhone(platform,device,readLocationReceipt), commands:Promise.resolve(), revision:0});
+    const bootRecovery=managedAndroid?new BootRecoveryStore(path.join(app.getPath('userData'),'managed-boot-recovery')):undefined;
+    mobileSessions.set(platform, {device, managed:new ManagedPhone(platform,device,readLocationReceipt,bootRecovery), commands:Promise.resolve(), revision:0});
   }
   return mobileSessions.get(platform);
 }

@@ -46,6 +46,7 @@ test('a wrong managed binding, unstable boot, or rejected GPS command cannot pub
 test('managed preparation waits for the current boot command receipt and never depends on a guest app requesting GPS',async()=>{
  let receipt=boot1;const calls=[];
  const device={serial:phones.bumble.serial,managedBoot:async()=>({phase:'ready',bootId:boot2}),
+  managedStartupState:async()=>({ready:true,systemUi:null}),
   isAppInstalled:async()=>true,openApp:async()=>calls.push('app')};
  const managed=new ManagedPhone('bumble',device,async serial=>{assert.equal(serial,device.serial);return receipt});
  assert.equal((await managed.prepare(()=>true)).ready,false);assert.deepEqual(calls,[]);

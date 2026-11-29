@@ -37,6 +37,35 @@ function focusedHomeWindow(output, home) {
   }
   return false;
 }
+function managedStartupWindow(output, expectedPackage) {
+  const lines=output.split(/\r?\n/).map(line=>line.trim());
+  const focus=lines.filter(line=>line.startsWith('mCurrentFocus=')),apps=lines.filter(line=>line.startsWith('mFocusedApp='));
+  if(focus.length!==1||apps.length!==1)return null;
+  const activity=/^mFocusedApp=ActivityRecord\{[^}]*?\bu0 ([^\s}]+)(?:\s|})/.exec(apps[0]);
+  const component=normalizedComponent(activity?.[1]);
+  if(!component)return null;
+  const pkg=component.split('/')[0];
+  const window=/^mCurrentFocus=(Window\{[a-f\d]+ u0 [^}]+\})$/i.exec(focus[0]);
+  if(!window)return null;
+  const headers=lines.flatMap((line,index)=>/^Window #\d+ Window\{/.test(line)&&line.endsWith(' '+window[1]+':')?[index]:[]);
+  if(headers.length!==1)return null;
+  const end=lines.findIndex((line,index)=>index>headers[0]&&/^Window #\d+ Window\{/.test(line));
+  const block=lines.slice(headers[0]+1,end<0?undefined:end).join('\n');
+  const one=(pattern,value)=>{const matches=[...block.matchAll(pattern)];return matches.length===1&&matches[0][1]===value};
+  const visible=one(/\bmDisplayId=(\d+)/g,'0')&&one(/\bmHasSurface=(true|false)/g,'true')&&
+    one(/\bisReadyForDisplay\(\)=(true|false)/g,'true')&&one(/\bshown=(true|false)/g,'true')&&
+    one(/\bisOnScreen=(true|false)/g,'true')&&one(/\bisVisible=(true|false)/g,'true');
+  if(visible&&one(/\bpackage=(\S+)/g,pkg)&&focusedHomeWindow(output,component)){
+    if(pkg===expectedPackage)return {kind:'ready',key:JSON.stringify([focus[0],component])};
+    if(!managedLaunchers.has(pkg)&&!['android','com.android.systemui'].includes(pkg))
+      return {kind:'attention',key:JSON.stringify([focus[0],component])};
+  }
+  if(!visible||(pkg!==expectedPackage&&!managedLaunchers.has(pkg))||
+     !/^mCurrentFocus=Window\{[a-f\d]+ u0 Application Not Responding: com\.android\.systemui\}$/i.test(focus[0])||
+     !one(/\bmOwnerUid=(\d+)/g,'1000')||!one(/\bpackage=(\S+)/g,'android')||
+     !one(/\bty=([A-Z_]+)/g,'SYSTEM_ALERT')||!/^\s*pfl=.*\bSYSTEM_ERROR\b/m.test(block))return null;
+  return {kind:'system-ui',key:JSON.stringify([focus[0],component])};
+}
 
 // Fixed labels only: never attach command arguments, serials, output or native messages.
 const OPERATIONS = [
@@ -166,6 +195,65 @@ class Android {
     if (name !== avd) throw Error('The assigned Android phone has an unexpected identity. Check its device configuration in Advanced settings.');
     const bootId = await read('cat', '/proc/sys/kernel/random/boot_id');
     return { phase: 'ready', bootId };
+  }
+
+  _managedStartupOwner(binding, expectedPackage, valid) {
+    const {phones}=require('./managed-phone.cjs');
+    const platform=Object.keys(phones).find(key=>phones[key].serial===binding?.serial&&phones[key].avd===binding?.avd);
+    if(!platform||typeof valid!=='function'||!/^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(binding?.bootId||'')||
+       ![APPS[platform],'com.android.vending'].includes(expectedPackage))
+      throw Error('A current managed phone, boot and target app are required.');
+    const serial=binding.serial,epoch=this.inputEpoch,scope=JSON.stringify(binding);
+    const check=()=>this._guard(serial,epoch,()=>JSON.stringify(binding)===scope&&valid()===true);
+    check();
+    return {serial,epoch,check,boot:async()=>{
+      check();const current=await this.managedBoot(serial,binding.avd);check();
+      if(current.phase!=='ready'||current.bootId!==binding.bootId)throw Error('The managed Android boot changed. Wait for the phone to be ready.');
+    }};
+  }
+
+  async managedStartupState(binding, expectedPackage, valid) {
+    const owner=this._managedStartupOwner(binding,expectedPackage,valid),{serial,epoch,check}=owner;
+    const run=args=>this._guardedOn(serial,epoch,['shell',...args],()=>{check();return true});
+    const unavailable={ready:false,systemUi:null};
+    await owner.boot();
+    const before=managedStartupWindow(await run(['dumpsys','window']),expectedPackage);
+    if(!before)return unavailable;
+    let systemUi=null;
+    if(before.kind==='system-ui'){
+      const dimensions=await this._dimensions(serial);check();
+      const dumpPath='/data/local/tmp/spicyswipe-'+randomUUID()+'.xml';
+      try{
+        const status=await run(['uiautomator','dump',dumpPath]);
+        if(/error|exception|could not|failed/i.test(status))return unavailable;
+        const xml=await run(['cat',dumpPath]);
+        if(!xml.trim().startsWith('<')||Buffer.byteLength(xml)>1024*1024)return unavailable;
+        systemUi=require('./managed-phone.cjs').knownSystemUiWait(xml);
+        const b=systemUi?.wait;
+        if(!b||!['x','y','width','height'].every(k=>Number.isInteger(b[k]))||b.x<0||b.y<0||b.width<=0||b.height<=0||
+           b.x+b.width>dimensions.width||b.y+b.height>dimensions.height)return unavailable;
+      }finally{
+        try{check();await run(['rm','-f',dumpPath])}catch{}check();
+      }
+    }
+    await owner.boot();check();
+    const after=managedStartupWindow(await run(['dumpsys','window']),expectedPackage);
+    if(!after||after.kind!==before.kind||after.key!==before.key)return unavailable;
+    return {ready:before.kind==='ready',systemUi,...(before.kind==='attention'?{attention:true}:{})};
+  }
+
+  async waitForManagedSystemUi(binding, expectedPackage, expectedKey, valid, reserve) {
+    if(typeof reserve!=='function'||!/^[a-f\d]{64}$/.test(expectedKey||''))throw Error('A current System UI marker and durable reservation are required.');
+    const owner=this._managedStartupOwner(binding,expectedPackage,valid),{serial,epoch,check}=owner;
+    const observed=await this.managedStartupState(binding,expectedPackage,()=>{check();return true});check();
+    if(observed.ready||observed.systemUi?.key!==expectedKey)return false;
+    const {x,y,width,height}=observed.systemUi.wait;
+    // No await between this durable, synchronous reservation and the guarded
+    // native input. An uncertain acknowledgement must be observed, never replayed.
+    if(reserve()!==true)return false;
+    check();
+    await this._guardedOn(serial,epoch,['shell','input','tap',String(Math.round(x+width/2)),String(Math.round(y+height/2))],()=>{check();return true});
+    return true;
   }
 
   async isAppInstalled(platform) {
@@ -512,7 +600,7 @@ class Android {
     const activity=await this._guardedOn(serial,epoch,['shell','dumpsys','activity','activities'],valid);
     const resumed=activity.split(/\r?\n/).filter(line=>/\b(?:mResumedActivity|topResumedActivity)\s*[:=]/.test(line));
     if(!resumed.length||resumed.some(line=>normalizedComponent(line.match(/\bu0\s+([^\s}]+)/)?.[1])!==viewer))return false;
-    const windows=await this._guardedOn(serial,epoch,['shell','dumpsys','window','windows'],valid);
+    const windows=await this._guardedOn(serial,epoch,['shell','dumpsys','window'],valid);
     if(!focusedHomeWindow(windows,viewer))return false;
     this._guard(serial,epoch,valid);reserve();this._guard(serial,epoch,valid);
     await this._guardedOn(serial,epoch,['shell','input','keyevent','4'],valid);

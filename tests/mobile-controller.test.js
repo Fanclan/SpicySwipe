@@ -4564,3 +4564,35 @@ test('the native Bumble viewer fixture grants recovery while an extra native con
   await x.run().catch(()=>{});assert.equal(backs,supported?1:0);assert.equal(x.c.session.count,3);assert.deepEqual(x.calls,[]);
  }
 });
+test('ordinary native Hinge poll identity review uses only three proven wheel moves without a pending action',async()=>{
+ for(const retired of ['none','run','count','phone']){
+ const {nativeOptionPoll}=require('./fixtures/hinge-native-option-poll.cjs');
+ const x=setup(),parse=require('../desktop/mobile-screen.cjs').readScreen;let moves=0;
+ await x.c.request('config',{swipe:{maxSwipes:1000,sessionMinutes:null,scrollProfile:true}});
+ Object.assign(x.c.session,{status:'running',runId:'ordinary-poll',count:7,endsAt:null,config:{...x.c.config.swipe}});
+ x.c.reservedCount=7;x.c.verificationProgress={runId:'ordinary-poll',count:7};
+ x.c.binding={serial:x.android.serial,avd:'assigned'};x.android.deviceIdentity=async()=>({...x.c.binding});
+ if(retired!=='none')x.c.rejectedPhoto={attempted:true,runId:retired==='run'?'old-run':x.c.session.runId,endsAt:null,
+  count:retired==='count'?6:7,serial:x.android.serial,avd:retired==='phone'?'old-phone':'assigned'};
+ x.c.readScreen=parse;x.c.readEvidence=async()=>({hashes:[]});
+ x.android.hierarchy=async()=>({xml:nativeOptionPoll({offset:moves*128}),foreground:'co.hinge.app'});
+ x.android.scrollProfile=async()=>assert.fail('An identified native wheel route must not use a generic drag');
+ x.android.wheelDiscover=async(point,valid)=>{assert.equal(valid(),true);assert.ok(Number.isInteger(point.x)&&Number.isInteger(point.y));moves++};
+ const t=x.c.token(),before=await x.c.read(t),result=await x.c.identifyProfile(before,t,()=>x.c.session.status==='running');
+ assert.equal(moves,3);assert.equal(result.identity,null);assert.equal(x.c.session.count,7);assert.equal(x.c.reservedCount,7);
+ assert.equal(x.c.verificationProgress.count,7);assert.equal(x.c.lastAction,null);assert.deepEqual(x.calls,[]);
+ }
+});
+test('ordinary Hinge poll review stops after unproved motion or lost input ownership without a fallback drag',async()=>{
+ for(const mode of ['stationary','canceled']){
+  const {nativeOptionPoll}=require('./fixtures/hinge-native-option-poll.cjs'),x=setup();let moves=0;
+  await x.c.request('config',{swipe:{scrollProfile:true}});x.c.readScreen=require('../desktop/mobile-screen.cjs').readScreen;
+  x.c.binding={serial:x.android.serial,avd:'assigned'};x.android.deviceIdentity=async()=>({...x.c.binding});
+  x.c.readEvidence=async()=>({hashes:[]});x.android.hierarchy=async()=>({xml:nativeOptionPoll(),foreground:'co.hinge.app'});
+  x.android.scrollProfile=async()=>assert.fail('No fallback drag is allowed');
+  x.android.wheelDiscover=async(_point,valid)=>{assert.equal(valid(),true);moves++;if(mode==='canceled')x.android.cancelInput()};
+  const t=x.c.token(),s=await x.c.read(t);
+  await assert.rejects(x.c.identifyProfile(s,t),mode==='stationary'?/movement was not confirmed/:/changed|cancel/i);
+  assert.equal(moves,1);assert.equal(x.c.lastAction,null);assert.equal(x.c.session.count,0);assert.deepEqual(x.calls,[]);
+ }
+});
