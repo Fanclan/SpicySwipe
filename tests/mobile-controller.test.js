@@ -174,6 +174,34 @@ test('explicit paused verification reconciles a captioned video without resuming
  assert.equal(result.hasPendingAction,false);assert.equal(result.completionVerified,false);assert.deepEqual(x.calls,[]);
 });
 
+test('paused Hinge verification traverses a long video and poll before two static identity observations',async()=>{
+ for(const evidence of ['photo','prompt']){
+  const {captionedVideo}=require('./fixtures/hinge-captioned-video.cjs'),parse=require('../desktop/mobile-screen.cjs').readScreen;
+  const x=await verificationFixture({count:387,status:'paused',issued:false});let moves=0,identified=0;
+  const pollSurface={x:40,y:360,width:640,height:520};
+  const poll=screen({name:'Example',identity:null,screenKey:'poll',photos:[],prompts:[],controls:{},reviewScrollSurface:pollSurface});
+  const staticCard=screen({name:'Example',identity:'identified-'+evidence,screenKey:'next',
+   ...(evidence==='prompt'?{photos:[],prompts:[{text:'A synthetic ordinary prompt'}]}:{})});
+  x.c.readScreen=(xml,o)=>typeof xml==='string'?parse(xml,o):xml;
+  x.android.hierarchy=async()=>{
+   assert.ok(x.saved().pendingAction);
+   if(moves>=5)identified++;
+   return {xml:moves<2?captionedVideo():moves<5?poll:staticCard,foreground:'co.hinge.app'};
+  };
+  x.android.scrollProfile=async(options,valid)=>{
+   assert.equal(valid(),true);assert.equal(options.direction,'up');
+   assert.deepEqual(options.surface,moves<2?{x:40,y:455,width:640,height:640}:pollSurface);
+   assert.ok(x.saved().nextFeedRefreshAt>x.c.session.now());assert.ok(x.saved().pendingAction);moves++;
+  };
+  x.android.refreshFeed=async()=>assert.fail('The safe review route needs no relaunch');
+  const before=x.c.snapshot(),result=await x.c.request('verifyPending',x.receipt());
+  assert.equal(moves,5);assert.equal(identified,2);assert.equal(result.hasPendingAction,false);
+  assert.equal(result.session.status,'paused');assert.equal(result.session.count,387);
+  assert.equal(result.session.runId,before.session.runId);assert.equal(result.session.endsAt,before.session.endsAt);
+  assert.equal(result.completionVerified,false);assert.deepEqual(x.calls,[]);
+ }
+});
+
 test('mobile verification rejects stale receipts and cancels on Pause, Stop and device changes',async()=>{
  for(const key of ['expectedRunId','expectedCount','expectedResumeEpoch','pendingActionToken']){
   const x=await verificationFixture();x.android.hierarchy=async()=>assert.fail('Stale receipt cannot read');
@@ -4060,15 +4088,41 @@ test('pending Hinge can observe through a ticking lower video while retaining it
  }
 });
 
-test('pending Hinge identity recovery spends at most three safe moves per durable five-minute cooldown',async()=>{
+test('pending Hinge identity recovery spends at most eight safe moves per durable five-minute cooldown',async()=>{
  const x=await pendingIdentityFixture();let moves=0;
  x.android.scrollProfile=async(options,valid)=>{assert.equal(valid(),true);assert.deepEqual(options.surface,x.surface);assert.ok(x.saved().nextFeedRefreshAt>x.now());moves++};
- assert.equal(await x.run(),false);assert.equal(moves,3);const cp=structuredClone(x.saved());
+ assert.equal(await x.run(),false);assert.equal(moves,8);const cp=structuredClone(x.saved());
  assert.equal(cp.nextFeedRefreshAt,x.now()+300000);assert.deepEqual(cp.pendingAction,x.initial.pendingAction);assert.equal(cp.session.count,484);
- assert.equal(await x.run(),false);assert.equal(moves,3);
- x.c.restoreCheckpoint(cp);x.c.session.status='running';assert.equal(await x.run(),false);assert.equal(moves,3);
- x.advance(300001);assert.equal(await x.run(),false);assert.equal(moves,6);
+ assert.equal(await x.run(),false);assert.equal(moves,8);
+ x.c.restoreCheckpoint(cp);x.c.session.status='running';assert.equal(await x.run(),false);assert.equal(moves,8);
+ x.advance(300001);assert.equal(await x.run(),false);assert.equal(moves,16);
  assert.deepEqual(x.saved().pendingAction,x.initial.pendingAction);assert.equal(x.saved().session.count,484);assert.deepEqual(x.calls,[]);
+});
+
+test('ordinary Hinge identification retains its three-move limit',async()=>{
+ const x=await pendingIdentityFixture();let moves=0;
+ x.android.scrollProfile=async(_options,valid)=>{assert.equal(valid(),true);moves++};
+ const result=await x.c.identifyProfile(x.next,x.c.token());
+ assert.equal(moves,3);assert.equal(result.identity,null);assert.equal(x.c.lastAction,x.guard);assert.deepEqual(x.calls,[]);
+});
+
+test('extended pending Hinge identity review cancels on fourth-move route and ownership changes',async()=>{
+ for(const mode of ['route','name','run','count','deadline','binding','input','pause','stop']){
+  const x=await pendingIdentityFixture();let moves=0;
+  x.android.scrollProfile=async(options,valid)=>{
+   assert.equal(valid(),true);assert.deepEqual(options.surface,x.surface);moves++;
+   if(moves!==4)return;
+   if(mode==='route')x.set({...x.next,reviewScrollSurface:null});
+   if(mode==='name')x.set({...x.next,name:'Third'});
+   if(mode==='run')x.c.session.runId='changed-run';if(mode==='count')x.c.session.count++;
+   if(mode==='deadline')x.c.session.endsAt=x.now()+60000;
+   if(mode==='binding')x.c.binding={...x.c.binding,avd:'different-phone'};
+   if(mode==='input')x.android.cancelInput();
+   if(mode==='pause'||mode==='stop')await x.c.request(mode);
+  };
+  await assert.rejects(x.run(),undefined,mode);assert.equal(moves,4,mode);
+  assert.deepEqual(x.saved().pendingAction,x.initial.pendingAction,mode);assert.ok(x.c.lastAction,mode);assert.deepEqual(x.calls,[],mode);
+ }
 });
 
 test('pending Hinge identity recovery rejects missing routes, editors, original names and unsafe session scope',async()=>{
@@ -4152,10 +4206,10 @@ test('pending Hinge identity recovery can revisit a safe partial endpoint only a
  const x=await pendingIdentityFixture();let moves=0;
  const partial={...x.next,screenKey:'partial-photo',scrollSurface:undefined,photos:[{key:'partial',bounds:box,like:null,revealDirection:'up'}]};
  x.android.scrollProfile=async(_options,valid)=>{assert.equal(valid(),true);moves++;x.set(partial)};
- assert.equal(await x.run(),false);assert.equal(moves,3);assert.equal(await x.run(),false);assert.equal(moves,3);
+ assert.equal(await x.run(),false);assert.equal(moves,8);assert.equal(await x.run(),false);assert.equal(moves,8);
  x.advance(300001);x.android.scrollProfile=async(_options,valid)=>{assert.equal(valid(),true);moves++;
   x.set(screen({name:'Next',identity:'next-evidence',screenKey:'next-evidence',scrollSurface:x.surface}));};
- assert.equal(await x.run(),true);assert.equal(moves,4);assert.equal(x.saved().session.count,484);assert.equal(x.c.lastAction,null);
+ assert.equal(await x.run(),true);assert.equal(moves,9);assert.equal(x.saved().session.count,484);assert.equal(x.c.lastAction,null);
 });
 
 async function pendingEndpointFixture(){

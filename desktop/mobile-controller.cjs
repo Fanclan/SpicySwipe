@@ -1277,7 +1277,10 @@ class MobileController{
  async identifyProfile(s,t,valid=()=>true,requireReviewSurface=false){
   if(this.platform!=='hinge'||s.kind!=='profile'||s.identity||(s.photos?.length&&!requireReviewSurface)||!s.name||!this.config.swipe.scrollProfile)return s;
   const name=s.name;
-  for(let i=0;i<3&&!s.identity;i++){
+  // Pending-action evidence may cross a long video and poll before a static card.
+  // Its caller reserves the durable cooldown and requires a safe route per move.
+  const moveLimit=requireReviewSurface?8:3;
+  for(let i=0;i<moveLimit&&!s.identity;i++){
    this.assert(t,valid);
    await this.scrollHinge(s,{fraction:.45,duration:450,direction:'up'},t,valid,requireReviewSurface);
    await this.pauseFor(450,t);this.assert(t,valid);s=await this.read(t);this.assert(t,valid);
