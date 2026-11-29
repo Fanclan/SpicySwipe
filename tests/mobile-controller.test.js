@@ -1509,6 +1509,55 @@ test('resuming a pending Bumble match dismisses only Close and reconciles the pr
   assert.deepEqual(x.calls.map(call=>call.kind),['session']);await x.c.request('stop');
  }
 });
+const bioPromoXml=require('node:fs').readFileSync(require('node:path').join(__dirname,'fixtures/mobile/bumble-add-bio-promo.xml'),'utf8');
+async function pendingBioPromo(){
+ const x=await verificationFixture({platform:'bumble',count:33,status:'paused'});
+ x.set(bioPromoXml);x.c.session.wait=()=>new Promise(()=>{});
+ x.c.readScreen=(xml,options)=>typeof xml==='string'?require('../desktop/mobile-screen.cjs').readScreen(xml,options):xml;
+ const hierarchy=x.android.hierarchy;x.android.hierarchy=async()=>({...await hierarchy(),foreground:'com.bumble.app'});
+ x.android.scrollProfile=x.android.swipeProfile=async()=>assert.fail('Pending banner recovery cannot navigate or vote');
+ x.c.review=x.c.act=async()=>assert.fail('The pending Like must be reconciled before another profile action');
+ return x;
+}
+test('resuming a pending Bumble bio promotion dismisses once and requires two independent transition observations',async()=>{
+ for(const stable of [false,true]){
+  const x=await pendingBioPromo(),pending=x.c.lastAction,runId=x.c.session.runId,config=structuredClone(x.c.config);
+  const next=bumble({name:'Next',identity:'next-profile',screenKey:'next'}),taps=[];let verifying=false,reads=0;
+  x.android.tapControl=async(bounds,valid)=>{
+   assert.equal(valid(),true);assert.equal(x.c.lastAction,pending);assert.equal(x.c.verificationProgress.count,32);
+   assert.deepEqual(bounds,{x:40,y:1096,width:640,height:96});taps.push(bounds);x.set(next);
+  };
+  const hierarchy=x.android.hierarchy;x.android.hierarchy=async()=>{
+   const raw=await hierarchy();
+   if(verifying){assert.equal(x.c.lastAction,pending);assert.equal(x.c.verificationProgress.count,32);if(++reads===2&&!stable)x.set({...next,identity:'changed-again'});}
+   return raw;
+  };
+  const resumed=await x.c.request('start',{resumeRunId:runId,expectedResumeEpoch:x.c.resumeRevision});
+  assert.equal(resumed.session.status,'running');assert.equal(resumed.session.runId,runId);assert.equal(resumed.session.count,33);
+  assert.equal(x.c.lastAction,pending);assert.equal(x.c.verificationProgress.count,32);assert.deepEqual(x.c.config,config);
+  verifying=true;
+  await x.c.sessionStep(x.c.session.config,()=>true,()=>assert.fail('No additional Like may be counted'),async()=>true,x.c.token());
+  assert.equal(reads,3,'worker observation plus two independent reconciliation reads');
+  assert.equal(taps.length,1);assert.equal(x.c.session.count,33);assert.equal(x.c.reservedCount,33);assert.equal(x.c.session.runId,runId);
+  assert.equal(x.c.lastAction,stable?null:pending);assert.equal(x.c.verificationProgress.count,stable?33:32);
+  assert.deepEqual(x.calls.map(call=>call.kind),['session']);await x.c.request('pause');
+ }
+});
+test('pending Bumble bio promotion refuses a changed fresh sheet or cancellation before Dismiss',async()=>{
+ for(const mode of ['changed','canceled']){
+  const x=await pendingBioPromo(),pending=x.c.lastAction,hierarchy=x.android.hierarchy;let reads=0,taps=0;
+  x.android.tapControl=async()=>{taps++;assert.fail('Unverified Dismiss must not be tapped')};
+  x.android.hierarchy=async()=>{
+   const raw=await hierarchy();if(++reads===2){
+    if(mode==='changed')return {...raw,xml:bioPromoXml.replace('content-desc="Add a bio"','content-desc="Continue"')};
+    x.c.invalidate('Paused');
+   }return raw;
+  };
+  await assert.rejects(x.c.request('start',{resumeRunId:x.c.session.runId}),/changed|cancel/i);
+  assert.equal(taps,0);assert.equal(x.c.session.status,'paused');assert.equal(x.c.session.count,33);
+  assert.equal(x.c.lastAction,pending);assert.equal(x.c.verificationProgress.count,32);
+ }
+});
 test('Bumble dismisses verified feedback after the ordinary footer Like before checking transition',async()=>{
  const initial=bumble({actionStrategy:'footer'}),footer=bumble({actionStrategy:'footer',name:'',identity:null,controls:{profileLike:control('Like')}}),feedback=bumble({...reminder(),kind:'feedbackPrompt'}),next=bumble({name:'Next',identity:'next',screenKey:'next'});
  let taps=0,commits=0;const x=setup(initial,{platform:'bumble',scroll:()=>x.set(footer),tap:()=>x.set(++taps===1?feedback:next)});

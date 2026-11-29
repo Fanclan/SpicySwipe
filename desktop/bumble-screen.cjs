@@ -208,9 +208,18 @@ function peopleWheel(nodes,context,h){
  return {bumbleWheelPoint:point,bumbleWheelKey:hash(['bumble-people-wheel',b(main),b(stack),viewport,top.order,
   entries.map(e=>e.order).sort((a,c)=>a-c),[toolbar,filter,backtrack,bar,left].map(n=>[n.a['resource-id'],b(n)])])};
 }
-// This optional native promotion has two separate choices. Only the explicitly
-// labelled lower Dismiss choice is exposed; verification and sheet chrome are not.
-function idVerifyPromoDismiss(nodes,visible,{bounds,fullyVisible,label,control}){
+const optionalPromoCopies=[{
+ heading:'Want more matches and more eyes on you?',subtitle:'It’s time to ID Verify!',
+ benefit1:'ID Verified members get up to 30% more matches and are seen by more people',
+ benefit2:'It helps to show you’re real and build trust before the conversation even starts',primary:'Verify now'
+},{
+ heading:'Adding a bio leads to better conversations',subtitle:'Add a few lines about who you are right now.',
+ benefit1:'For example: what you’re into, where you are in life, and what you’re looking for',
+ benefit2:'Men with bios see 73% better chats and exchange 2x more messages',primary:'Add a bio'
+}];
+// These optional native promotions have two separate choices. Only the explicitly
+// labelled lower Dismiss choice is exposed; primary CTAs and sheet chrome are not.
+function optionalPromoDismiss(nodes,visible,copy,{bounds,fullyVisible,label,control}){
  if(nodes.length!==visible.length)return null;
  const children=p=>visible.filter(n=>n.parent===p),known=new Set(),labels=new Set();
  const accept=(n,type,count)=>{
@@ -243,11 +252,10 @@ function idVerifyPromoDismiss(nodes,visible,{bounds,fullyVisible,label,control})
     !accept(scroll,'android.widget.ScrollView',7)||!accept(actions,'android.view.View',2))return null;
  const [badge,heading,subtitle,icon1,benefit1,icon2,benefit2]=children(scroll);
  if(![badge,icon1,icon2].every(n=>accept(n,'android.view.View',0))||
-    !text(heading,'Want more matches and more eyes on you?')||!text(subtitle,'It’s time to ID Verify!')||
-    !text(benefit1,'ID Verified members get up to 30% more matches and are seen by more people')||
-    !text(benefit2,'It helps to show you’re real and build trust before the conversation even starts'))return null;
+    !text(heading,copy.heading)||!text(subtitle,copy.subtitle)||
+    !text(benefit1,copy.benefit1)||!text(benefit2,copy.benefit2))return null;
  const [verify,dismiss]=children(actions),choiceLabels=[];
- for(const [choice,caption]of [[verify,'Verify now'],[dismiss,'Dismiss']]){
+ for(const [choice,caption]of [[verify,copy.primary],[dismiss,'Dismiss']]){
   const [name,background,glyph,button]=children(choice);
   if(!accept(choice,'android.view.View',4)||!description(name,caption)||
      !accept(background,'android.view.View',0)||!accept(glyph,'android.view.View',0)||!accept(button,'android.widget.Button',0)||
@@ -496,10 +504,10 @@ module.exports=function readBumble(xml,options,h){
   if(key)result.bumblePhotoViewerKey=key;
   return block(key?'Close the Bumble photo viewer to return to People.':'The Bumble photo viewer could not be verified.');
  }
- const idVerifyPromo=['Want more matches and more eyes on you?','It’s time to ID Verify!'].some(s=>find(s).length);
- if(idVerifyPromo){
-  const dismiss=idVerifyPromoDismiss(nodes,visible,h);
-  if(!dismiss)return block('The optional Bumble ID Verify promotion or its Dismiss control could not be verified.');
+ const optionalPromos=optionalPromoCopies.filter(copy=>[copy.heading,copy.subtitle].some(s=>find(s).length));
+ if(optionalPromos.length){
+  const dismiss=optionalPromos.length===1&&optionalPromoDismiss(nodes,visible,optionalPromos[0],h);
+  if(!dismiss)return block('The optional Bumble promotion or its Dismiss control could not be verified.');
   result.kind='promoOffer';result.controls.dismiss=dismiss;return result;
  }
  const matchesReminder=['You’ve got matches waiting','Someone’s popular! Why not see where your matches lead?','See matches'].some(s=>find(s).length);
