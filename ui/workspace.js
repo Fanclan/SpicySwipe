@@ -118,6 +118,22 @@
       const start=$('[data-action="start"]'),pause=$('[data-action="pause"]'),stop=$('[data-action="stop"]'),review=$('[data-action="reviewHeld"]');
       start.disabled=active||Boolean(bridge.web&&!page.connected);start.hidden=false;start.querySelector('span').textContent=s.status==='paused'?'Resume session':'Start session';
       pause.disabled=!active;stop.disabled=false;review.hidden=true;
+      if(page.hasPendingAction){
+        const age=Number.isFinite(page.pendingAgeMs)?` Waiting ${Math.floor(page.pendingAgeMs/60000)} minutes.`:'';
+        const held=page.controlIntent==='paused'||s.status==='paused'?'Paused · ':s.status==='idle'?'Idle · ':
+          s.completionReason==='time'?'Time limit reached · ':'';
+        $('#session-badge').textContent=held+(page.verificationStatus==='stalled'?'Action unconfirmed':'Awaiting verification');
+        $('#session-message').textContent=(page.reason||'The previous action is unconfirmed. Its profile slot remains counted.')+age;
+        if(s.status!=='paused')start.disabled=true;
+      }else if(s.status==='complete'&&s.completionReason==='time'){
+        $('#session-badge').textContent='Time limit reached';
+        $('#session-message').textContent='Your session time is up.'+(Number.isInteger(page.verifiedCount)?
+          ` ${page.verifiedCount} of ${s.count} recorded actions verified.`:'');
+      }else if(s.status==='complete'&&typeof page.completionVerified==='boolean'){
+        $('#session-badge').textContent=page.completionVerified?'Verified complete':'Verification incomplete';
+        $('#session-message').textContent=page.completionVerified?`${page.verifiedCount} profiles verified. This session is complete.`:
+          (page.reason||'The session limit was reached, but not every recorded action is verified.');
+      }
       const archive=$('[data-action="reviewArchive"]'),help=$('#session-controls-help');
       archive.hidden=true;help.hidden=false;
       const archived=page.tinderHandoffArchived;

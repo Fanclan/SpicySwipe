@@ -29,7 +29,7 @@ let locationPermission;
 let window, tinder, service, activePlatform = 'tinder', viewVisible = false;
 const webMode = process.env.SPICYSWIPE_WEB === '1';
 const managedAndroid = webMode && process.env.SPICYSWIPE_MANAGED_ANDROID === '1';
-let heldTinder;
+let heldTinder,tinderCheckpoint;
 let webServer, loginPopup, webVisible = false, tinderDocumentId = null;
 const locationReload = new (require('./tinder-location-reload.cjs'))({
   capture:()=>tinderDocumentId?sendTinderCommand('prepareLocationReload',{documentId:tinderDocumentId}):Promise.resolve(null),
@@ -45,9 +45,10 @@ async function persistAndroid(patch,platform){
  androidPreferenceWrites=androidPreferenceWrites.catch(()=>{}).then(()=>fs.writeFile(path.join(app.getPath('userData'),'android.json'),snapshot,{mode:0o600}));await androidPreferenceWrites;
 }
 const mobileControllers = new Map();
+const mobileVerificationRestores=new Set(),mobileVerificationNotices=new Set();
 function invalidateMobile(reason,force=false,platform){
  for(const [key,session] of mobileSessions)if(!platform||key===platform)session.revision++;
- for(const [key,c] of mobileControllers)if((!platform||key===platform)&&(force||c.busy||c.screen||c.draft||c.session.status==='running'||c.session.status==='paused'))c.invalidate(reason,{stop:force});
+ for(const [key,c] of mobileControllers)if((!platform||key===platform)&&(force||c.loading||c.verificationArmed||c.lastAction||c.busy||c.screen||c.draft||c.session.status==='running'||c.session.status==='paused'))c.invalidate(reason,{stop:force});
 }
 const drainMobile=platform=>Promise.all([...mobileControllers].filter(([key])=>!platform||key===platform).map(([,c])=>c.drain()));
 function getMobile(platform=activePlatform){
@@ -59,8 +60,43 @@ function getMobile(platform=activePlatform){
   const capturePicture=async()=>nativeImage.createFromDataURL(await device.screenshot());
   mobileControllers.set(platform,new MobileController({android:device,service,platform,isManagedPhone,recoverDevice:options=>device.recover({...options,supervised:managedAndroid&&device.serial===phones[platform].serial}),checkpointStore:new (require('./mobile-checkpoint.cjs'))(path.join(app.getPath('userData'),'sessions',platform+'.json')),changed:state=>send('mobile:state',state),readEvidence:(screen,signal)=>
    require('./mobile-vision.cjs').captureEvidence(screen,capturePicture,{signal,fromBitmap:(bytes,size)=>nativeImage.createFromBitmap(bytes,size)})}));
+  if(webMode)mobileControllers.get(platform).visible=webVisible;
  }
  return mobileControllers.get(platform);
+}
+async function restoreMobileVerification(platform){
+ if(quitting||!mobileVerificationRestores.has(platform))return;
+ const state=mobileSession(platform),controller=getMobile(platform);
+ if(state.selectionToken||state.preparing||controller.busy)return;
+ const revision=state.revision;
+ let selectionToken;
+ try{
+  const candidate=await controller.restoreVerification();
+  if(quitting||state.revision!==revision||state.selectionToken||state.preparing||controller.busy)return;
+  if(!candidate){mobileVerificationRestores.delete(platform);return}
+  const preference=androidPreferences.platforms?.[platform],binding=candidate.binding;
+  const expected=usesManagedPhone(platform,preference,managedAndroid)?phones[platform]:
+   {serial:preference?.preferredSerial,avd:preference?.preferredAvd||null};
+  if(binding.serial!==expected.serial||(binding.avd||null)!==(expected.avd||null))
+   throw Error('Saved verification phone no longer matches the configured phone.');
+  if([...mobileSessions].some(([key,other])=>key!==platform&&(other.device.serial===binding.serial||other.pendingSerial===binding.serial)))
+   throw Error('Saved verification phone is assigned to another platform.');
+  selectionToken={};state.selectionToken=selectionToken;state.pendingSerial=binding.serial;
+  const task=state.commands.then(async()=>{
+   if(quitting||revision!==state.revision||state.selectionToken!==selectionToken)throw Error('Device selection changed.');
+   await state.device.select(binding.serial);
+   if(quitting||revision!==state.revision||state.selectionToken!==selectionToken)throw Error('Device selection changed.');
+   await controller.activateVerification(candidate);
+  });
+  state.commands=task.catch(()=>{});await task;mobileVerificationRestores.delete(platform);
+ }catch{
+  if(!mobileVerificationNotices.has(platform)){
+   mobileVerificationNotices.add(platform);
+   send('notice',{message:`${phones[platform]===phones.hinge?'Hinge':'Bumble'} final verification is waiting for its original configured phone.`,error:true});
+  }
+ }finally{
+  if(selectionToken&&state.selectionToken===selectionToken){state.selectionToken=null;state.pendingSerial=null}
+ }
 }
 const send = (type,data) => {
   if (type==='page' && heldTinder) data=heldTinder.project(data);
@@ -69,9 +105,9 @@ const send = (type,data) => {
 };
 function trusted(event) { return window && event.sender === window.webContents && event.senderFrame === event.sender.mainFrame && P.isTrustedUI(event.senderFrame.url,uiURL); }
 function trustedTinder(event) { return tinder && !tinder.webContents.isDestroyed() && event.sender === tinder.webContents && event.senderFrame === event.sender.mainFrame && P.isTinderURL(event.senderFrame.url); }
-function tinderSettings(data) { return {...data,desktopActive:true,desktopHost:true,desktopVisible:webMode ? webVisible : !!window&&!window.isMinimized?.()&&window.isVisible?.()!==false}; }
+function tinderSettings(data) { return {...data,desktopActive:true,desktopHost:true,desktopDurableCheckpoint:Boolean(tinderCheckpoint),desktopVisible:webMode ? webVisible : !!window&&!window.isMinimized?.()&&window.isVisible?.()!==false}; }
 function cancelPending() { for (const p of pending.values()) { clearTimeout(p.timer); p.reject(Error('Tinder navigated or closed. Refresh its context before continuing.')); } pending.clear(); }
-const tinderPageActions=new Set(['context','insert','send','start','pause','stop','discover','dismissDraft']);
+const tinderPageActions=new Set(['context','insert','send','start','pause','stop','discover','dismissDraft','verifyPending']);
 function page(action,data) {
   const hostControl=heldTinder && (action==='continueHeld'||action==='archiveHeld');
   if (!hostControl && !tinderPageActions.has(action)) return Promise.reject(Error('Unknown page action.'));
@@ -81,6 +117,12 @@ function page(action,data) {
 function rendererPage(action,data) {
   if (!tinderPageActions.has(action)) return Promise.reject(Error('Unknown Tinder renderer action.'));
   locationReload?.userAction(action);
+  if(tinderCheckpoint&&(tinderCheckpoint.present||tinderDocumentId)&&['pause','stop'].includes(action)){
+    // Revoke the old revision before asking the renderer to cancel its worker. A
+    // delayed reserve acknowledgment must not authorize input after Pause/Stop.
+    const ticket=tinderCheckpoint.control(action);
+    return sendTinderCommand('applyCheckpointControl',{documentId:tinderDocumentId,...ticket});
+  }
   return sendTinderCommand(action,data);
 }
 function prepareTinderBudget(remaining,source) {
@@ -126,13 +168,13 @@ function ensureTinder() {
     if (!(details.isMainFrame??isMainFrame)) return;
     const target=details.url??url;
     const inPlace=details.isSameDocument??sameDocument;
-    if(!inPlace)tinderDocumentId=null;
+    if(!inPlace){tinderDocumentId=null;tinderCheckpoint?.detach()}
     locationReload?.navigating(tinder.webContents,target,inPlace);
     cancelPending();if(webMode&&!P.isTinderURL(target))webLocation.stop(undefined,false);
   });
   tinder.webContents.on('did-navigate', (_event,url,status)=>locationReload?.committed(tinder.webContents,url,status));
   tinder.webContents.on('will-redirect', details=>{if(details.isMainFrame)locationReload?.userAction('stop');});
-  tinder.webContents.on('render-process-gone', () => {locationReload?.discard();cancelPending();send('page',{connected:false,error:'Tinder closed unexpectedly. Reload it to reconnect.'});});
+  tinder.webContents.on('render-process-gone', () => {tinderDocumentId=null;tinderCheckpoint?.detach();locationReload?.discard();cancelPending();send('page',{connected:false,error:'Tinder closed unexpectedly. Reload it to reconnect.'});});
   tinder.webContents.on('did-fail-load', (_event,code,description,url,isMainFrame) => {
     if(isMainFrame && code!==-3){locationReload.failed(tinder.webContents,url);send('notice',{message:'Tinder could not load: '+description,error:true});}
   });
@@ -312,6 +354,19 @@ async function dispatch(action,data={}) {
 }
 ipcMain.handle('desktop:request',async(event,action,data)=>{if(!trusted(event)||typeof action!=='string')throw Error('Untrusted desktop request.');return dispatch(action,data);});
 ipcMain.handle('tinder:service',async(event,action,data)=>{if(!trustedTinder(event)||!P.allowedTinderAction(action))throw Error('Untrusted Tinder request.');const result=await service.request(action,data);return action==='load'?tinderSettings(result):result;});
+// This channel is private to the isolated preload. Neither the website nor the
+// public workspace RPC can supply a checkpoint or choose its document owner.
+ipcMain.handle('tinder:checkpoint',async(event,action,data)=>{
+  if(!trustedTinder(event)||!tinderCheckpoint)throw Error('Untrusted Tinder checkpoint request.');
+  if(action==='attach'){
+    if(tinderDocumentId)throw Error('The Tinder document already has a checkpoint owner.');
+    const id=randomUUID(),ticket=tinderCheckpoint.attach(id);tinderDocumentId=id;
+    return {documentId:id,...ticket};
+  }
+  if(action!=='write'||!tinderDocumentId||data?.documentId!==tinderDocumentId)
+    throw Error('Tinder checkpoint document ownership changed.');
+  return tinderCheckpoint.write(tinderDocumentId,data.revision,data.kind,data.checkpoint);
+});
 ipcMain.on('tinder:result',(event,data)=>{if(!trustedTinder(event))return;const p=pending.get(data?.id);if(!p)return;pending.delete(data.id);clearTimeout(p.timer);data.error?p.reject(Error(data.error)):p.resolve(data.result);});
 ipcMain.on('tinder:state',(event,data)=>{if(trustedTinder(event))send('page',data);});
 ipcMain.on('tinder:refresh-empty',(event,data)=>{
@@ -321,12 +376,14 @@ ipcMain.on('tinder:refresh-empty',(event,data)=>{
 });
 ipcMain.on('tinder:ready',(event,data)=>{
   if(!trustedTinder(event)||typeof data?.documentId!=='string'||data.documentId.length!==36)return;
-  tinderDocumentId=data.documentId;
+  if(tinderCheckpoint){if(!tinderDocumentId||data.documentId!==tinderDocumentId)return}
+  else tinderDocumentId=data.documentId;
   if(data.reloaded===true)locationReload?.ready(event.sender,data.documentId);
 });
 function scheduleMobileWatch(){
  if(quitting)return;
  mobileWatchTimer=setTimeout(async()=>{
+  for(const platform of mobileVerificationRestores)await restoreMobileVerification(platform);
   for(const [platform,c] of mobileControllers){
    if(window&&!window.isDestroyed()&&c.openerArmed&&mobileSession(platform).device.serial&&!c.busy){
     try{await dispatch('mobile:request',{platform,action:'watch'})}catch(error){c.invalidate('Opener watcher stopped: '+error.message);}
@@ -344,7 +401,7 @@ async function createWindow() {
   window.once('ready-to-show',()=>window.show());
   for(const event of ['minimize','hide'])window.on(event,()=>{if(tinder)service.request('load').then(settings=>tinder?.webContents.send('tinder:settings',{...tinderSettings(settings),desktopVisible:false}));for(const c of mobileControllers.values())c.request('visibility',{visible:false});});
   for(const event of ['restore','show'])window.on(event,()=>{if(tinder)service.request('load').then(settings=>tinder?.webContents.send('tinder:settings',{...tinderSettings(settings),desktopVisible:true}));for(const c of mobileControllers.values())c.request('visibility',{visible:true});});
-  window.on('closed',()=>{invalidateMobile('Workspace closed.');closeAndroidWindow();cancelPending();if(tinder&&!tinder.webContents.isDestroyed())tinder.webContents.close();tinder=null;window=null;});
+  window.on('closed',()=>{if(!quitting)invalidateMobile('Workspace closed.');closeAndroidWindow();cancelPending();if(tinder&&!tinder.webContents.isDestroyed())tinder.webContents.close();tinder=null;tinderDocumentId=null;tinderCheckpoint?.detach();window=null;});
   if(webMode){window.show();return;}
   await window.loadFile(path.join(__dirname,'index.html'));
 }
@@ -352,6 +409,7 @@ if(!app.requestSingleInstanceLock())app.quit();
 else {
  app.on('second-instance',()=>{if(window){if(window.isMinimized())window.restore();window.focus();}});
  app.whenReady().then(async()=>{
+  if(webMode)tinderCheckpoint=new (require('./tinder-checkpoint.cjs'))(path.join(app.getPath('userData'),'sessions','tinder.json'));
   if(webMode)heldTinder=new (require('./tinder-held-session.cjs'))(path.join(app.getPath('userData'),'sessions','tinder-held.json'),process.env.SPICYSWIPE_TINDER_HELD_SESSION);
   service = new Service({file:path.join(app.getPath('userData'),'settings.json'),webMode,safeStorage:webMode ? require('../web/server.cjs').credentialStore(process.env.SPICYSWIPE_STORAGE_KEY) : safeStorage,fetchImpl:(input,init)=>net.fetch(input,{...init,credentials:'omit',bypassCustomProtocolHandlers:true}),onChange:data=>{send('settings',data);if(tinder&&!tinder.webContents.isDestroyed()&&P.isTinderURL(tinder.webContents.getURL()))tinder.webContents.send('tinder:settings',tinderSettings(data));}});
   let androidConfig={};try{androidConfig=JSON.parse(await fs.readFile(path.join(app.getPath('userData'),'android.json'),'utf8'));}catch{}
@@ -365,6 +423,7 @@ else {
   if(!webMode)await locationPermission.load();
   Menu.setApplicationMenu(Menu.buildFromTemplate([...(process.platform==='darwin'?[{label:'SpicySwipe',submenu:[{role:'about'},{type:'separator'},{role:'hide'},{role:'quit'}]}]:[]),{label:'Edit',submenu:[{role:'undo'},{role:'redo'},{type:'separator'},{role:'cut'},{role:'copy'},{role:'paste'},{role:'selectAll'}]},{label:'Privacy',submenu:[{id:'tinder-location',label:'Allow Tinder location',type:'checkbox',checked:locationPermission.allowed,click:async item=>{const revoking=!item.checked;try{await locationPermission.setAllowed(item.checked);}catch(error){item.checked=locationPermission.allowed;dialog.showErrorBox('Location permission could not be saved',error.message+' Your change may not survive restarting SpicySwipe.');}finally{if(revoking&&tinder&&!tinder.webContents.isDestroyed())tinder.webContents.reload();}}}]},{label:'Window',submenu:[{role:'minimize'},{role:'zoom'},{role:'close'}]}]));
   await createWindow();
+  if(tinderCheckpoint?.present)ensureTinder();
   if(webMode){
     webServer = await require('../web/server.cjs').start({password:process.env.SPICYSWIPE_PASSWORD,onPresence:visible=>{
       webVisible=visible;
@@ -392,9 +451,10 @@ else {
       return dispatch(action,data);
     }});
   }
+  if(webMode)for(const platform of Object.keys(phones)){mobileVerificationRestores.add(platform);await restoreMobileVerification(platform)}
   scheduleMobileWatch();
  }).catch(error=>{if(webMode){console.error(error.message);app.exit(1);}else{dialog.showErrorBox('SpicySwipe could not start',error.message);app.quit();}});
  app.on('activate',()=>{if(!window&&service)createWindow();});
  app.on('window-all-closed',()=>{if(process.platform!=='darwin')app.quit();});
- app.on('before-quit',()=>{quitting=true;clearTimeout(mobileWatchTimer);invalidateMobile('Application closed.');for(const state of mobileSessions.values())state.device.dispose();});
+ app.on('before-quit',()=>{quitting=true;clearTimeout(mobileWatchTimer);for(const controller of mobileControllers.values())controller.shutdown();for(const state of mobileSessions.values())state.device.dispose();});
 }

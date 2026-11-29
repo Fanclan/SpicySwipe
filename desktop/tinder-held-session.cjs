@@ -98,7 +98,8 @@ class TinderHeldSession{
     const segment=raw?.connected===true?metadata(raw.session):null;
     const accepted=this.stage==='acknowledged'&&this.matches(segment,this.record.successorId);
     if(accepted&&(segment.count>this.record.successorCount||segment.status==='complete')){
-      try{this.save({successorCount:segment.count,stage:segment.status==='complete'?'complete':'acknowledged'})}catch{}
+      const complete=segment.status==='complete'&&raw.hasPendingAction!==true&&raw.completionVerified!==false;
+      try{this.save({successorCount:segment.count,stage:complete?'complete':'acknowledged'})}catch{}
     }
     const stage=this.stage,source=this.record?.source;
     const minimumOnly=stage==='dispatching'||stage==='invalid'||(stage==='acknowledged'&&(!accepted||segment.status==='idle'));
@@ -109,7 +110,10 @@ class TinderHeldSession{
     else if(accepted&&!minimumOnly)Object.assign(session,{status:segment.status,phase:segment.phase,error:segment.error,nextActionAt:segment.nextActionAt});
     else session.error=stage==='invalid'?'Tinder recovery data needs repair.':minimumOnly?
       'The successor could not be confirmed. Showing the minimum recorded count.':'The last Tinder Like was unconfirmed before deployment.';
-    return {...raw,connected:raw?.connected===true,session,tinderHandoff:{stage,source:source?{...source}:null,minimumOnly,rendererSession:segment}};
+    // Proof from a new successor never establishes delivery of historical actions.
+    return {...raw,connected:raw?.connected===true,session,completionVerified:false,verifiedCount:null,
+      verificationStatus:raw?.hasPendingAction?raw.verificationStatus:'unverified',
+      tinderHandoff:{stage,source:source?{...source}:null,minimumOnly,rendererSession:segment}};
   }
   async continue(data,send,prepare){
     const {source}=this.record,remaining=source.limit-source.count;

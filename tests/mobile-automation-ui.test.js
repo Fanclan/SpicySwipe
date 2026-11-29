@@ -95,7 +95,7 @@ test('mobile status respects the active session limits while waiting for profile
   const base={status:'running',phase:'waiting for profiles',count:12,nextActionAt:Date.now()+300000};
   const screen={kind:'empty',controls:{},context:{}};
   f.ui.handleState(snapshot({screen,session:{...base,limit:null,endsAt:Date.now()+60000}}));
-  assert.match(f.el('session').textContent,/12 issued profile actions/);
+  assert.match(f.el('session').textContent,/12 recorded profile actions/);
   assert.match(f.el('session').textContent,/deadline/);
   f.ui.handleState(snapshot({screen,session:{...base,limit:1000,endsAt:null}}));
   assert.match(f.el('session').textContent,/12 \/ 1000/);
@@ -118,6 +118,26 @@ test('Bumble shows an unconfirmed last action alongside the terminal counter', a
   f.ui.handleState({ ...state, hasPendingAction: false });
   assert.doesNotMatch(f.el('session').textContent, /unconfirmed/i);
 });
+test('mobile pending age and final verification never present a stalled action as ordinary completion',async t=>{
+ const f=await fixture(t),session={status:'complete',phase:'complete',completionReason:'limit',count:1000,limit:1000};
+ const pending=snapshot({session,hasPendingAction:true,pendingAgeMs:180000,verificationStatus:'stalled',completionVerified:false,reason:'The next profile cannot yet be identified.'});
+ f.ui.handleState(pending);
+ assert.match(f.el('session').textContent,/verification stalled/i);assert.match(f.el('session').textContent,/3 min/i);
+ assert.doesNotMatch(f.el('session').textContent,/complete/i);assert.match(f.el('reason').textContent,/cannot yet be identified/);
+ f.ui.handleState({...pending,session:{...session,status:'running',phase:'reviewing'}});
+ assert.match(f.el('session').textContent,/verification stalled/i);assert.doesNotMatch(f.el('session').textContent,/running|reviewing/i);
+ f.ui.handleState({...pending,hasPendingAction:false,pendingAgeMs:null,verificationStatus:'verified',completionVerified:true});
+ assert.match(f.el('session').textContent,/completion verified/i);assert.doesNotMatch(f.el('session').textContent,/stalled|unconfirmed/i);
+ f.ui.handleState({...pending,hasPendingAction:false,pendingAgeMs:null,verificationStatus:'unverified',completionVerified:false});
+ assert.match(f.el('session').textContent,/limit reached.*verification unavailable/i);
+});
+test('mobile unknown history is recorded and disarmed pending completion only awaits verification',async t=>{
+ const f=await fixture(t),session={status:'complete',phase:'complete',completionReason:'limit',count:1000,limit:1000};
+ f.ui.handleState(snapshot({session,verifiedCount:null,hasPendingAction:false,completionVerified:false,verificationStatus:'unverified'}));
+ assert.match(f.el('session').textContent,/recorded profile actions/);assert.doesNotMatch(f.el('session').textContent,/issued|completion verified/i);
+ f.ui.handleState(snapshot({session,verifiedCount:999,hasPendingAction:true,completionVerified:false,verificationStatus:'pending',pendingAgeMs:1000,reason:'Paused.'}));
+ assert.match(f.el('session').textContent,/awaiting verification/i);assert.doesNotMatch(f.el('session').textContent,/verifying previous/i);
+});
 test('Hinge distinguishes a held profile, a Discover reopen check, and a verified empty feed',async t=>{
   const f=await fixture(t),session={status:'running',count:26,limit:1000,nextActionAt:Date.now()+30000};
   const empty={kind:'empty',context:{},controls:{}};
@@ -132,7 +152,7 @@ test('Hinge distinguishes a held profile, a Discover reopen check, and a verifie
     f.ui.handleState(snapshot({screen,session:{...session,phase}}));
     const status=f.el('session').textContent;
     assert.ok(status.startsWith(expected),status);
-    assert.match(status,/26 \/ 1000 issued profile actions.*Next check/);
+    assert.match(status,/26 \/ 1000 recorded profile actions.*Next check/);
     assert.doesNotMatch(status,/deadline|next action/i);
     if(kind==='empty')assert.match(f.el('reason').textContent,/Waiting for new profiles/);
   }
@@ -140,11 +160,11 @@ test('Hinge distinguishes a held profile, a Discover reopen check, and a verifie
 test('Hinge held-profile labels apply only to running Hinge sessions',async t=>{
   const f=await fixture(t),session={phase:'waiting for another profile',count:7,limit:null,endsAt:Date.now()+60000};
   f.ui.handleState(snapshot({session:{...session,status:'paused'}}));
-  assert.match(f.el('session').textContent,/paused.*7 issued profile actions.*deadline/);
+  assert.match(f.el('session').textContent,/paused.*7 recorded profile actions.*deadline/);
   assert.doesNotMatch(f.el('session').textContent,/No verified Like target/);
   f.ui.setPlatform('bumble');await tick();
   f.ui.handleState(snapshot({platform:'bumble',session:{...session,status:'running'}}));
-  assert.match(f.el('session').textContent,/running.*7 issued profile actions.*deadline/);
+  assert.match(f.el('session').textContent,/running.*7 recorded profile actions.*deadline/);
   assert.doesNotMatch(f.el('session').textContent,/No verified Like target/);
 });
 test('an invalid mobile start leaves both its device and saved settings alone',async t=>{

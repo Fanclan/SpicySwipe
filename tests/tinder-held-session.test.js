@@ -207,3 +207,12 @@ test('after a receipt write fails, the owner may still stop the active renderer 
   assert.equal(result.tinderHandoff.stage,'invalid');assert.equal(result.tinderHandoff.rendererSession.status,'idle');
   await assert.rejects(h.control('start',{},x.send));
 });
+test('a durable successor never verifies legacy source actions or finishes with a pending final action',async t=>{
+ const x=setup(t),h=x.open();await h.control('continueHeld',approval,x.send,x.prepare);
+ const raw={...view('complete',750,next),hasPendingAction:true,completionVerified:false,verifiedCount:749};
+ const pending=h.project(raw);assert.equal(pending.tinderHandoff.stage,'acknowledged');
+ assert.equal(pending.completionVerified,false);assert.equal(pending.verifiedCount,null);
+ const finished=h.project({...raw,hasPendingAction:false,completionVerified:true,verifiedCount:750});
+ assert.equal(finished.session.count,1000);assert.equal(finished.completionVerified,false);assert.equal(finished.verifiedCount,null);
+ assert.equal(finished.tinderHandoff.stage,'complete');
+});

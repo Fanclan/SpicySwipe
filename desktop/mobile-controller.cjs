@@ -71,11 +71,19 @@ class MobileController{
   if(!['hinge','bumble'].includes(platform))throw Error('Unknown mobile platform.');
   Object.assign(this,{android,service,platform,changed,random,wait,photoHashes,readEvidence,checkpointStore,recoverDevice,isManagedPhone});this.readFailures=0;this.nextFeedRefreshAt=0;this.nextFeedRetryAt=0;this.nextHomeLaunchAt=0;this.loadingFeedRelaunched=false;this.binding=null;this.reservedCount=0;this.recoveryAttempts=0;this.readScreen=readScreen||require('./mobile-screen.cjs').readScreen;
   this.config=Config.normalize();this.screen=null;this.draft=null;this.selectedPhoto=null;this.selectedPrompt=null;this.queue=Promise.resolve();this.epoch=0;this.busy=false;this.loaded=false;this.loading=null;this.reviewContext=null;this.visible=true;this.lastAction=null;this.openerAttempts=new Set();this.openerArmed=false;this.watchPending=false;this.abort=new AbortController();
-  this.resumeRevision=0;this.coldControl=null;
+  this.resumeRevision=0;this.coldControl=null;this.verificationArmed=false;this.verificationTimer=null;this.verificationQueued=false;this.completionVerification=null;this.verificationProgress=null;
+  this.verificationInstance=randomUUID();this.shuttingDown=false;this.freshVerificationStart=null;
   this.session=new Session({random,wait,act:(c,valid,commit,sleep)=>this.enqueue(token=>this.sessionStep(c,valid,commit,sleep,token),{session:true}),changed:()=>this.notify()});
  }
  snapshot(){
   const offer=this.currentSkipOffer(),session=this.session.snapshot(),hasPendingAction=Boolean(this.lastAction);
+  if(hasPendingAction)session.count=Math.max(session.count,this.reservedCount);
+  const pendingAgeMs=hasPendingAction&&Number.isFinite(this.lastAction.createdAt)?Math.max(0,this.session.now()-this.lastAction.createdAt):null;
+  const receipt=this.completionVerification;
+  const verifiedCount=this.verificationProgress?.runId===session.runId?this.verificationProgress.count:null;
+  const completionVerified=!this.storageError&&!hasPendingAction&&session.status==='complete'&&session.completionReason==='limit'&&
+   Boolean(receipt&&receipt.runId===session.runId&&receipt.count===session.count&&receipt.limit===session.limit&&receipt.endsAt===session.endsAt&&session.count===session.limit&&verifiedCount===session.count);
+  const verificationStatus=hasPendingAction?(pendingAgeMs>=120000?'stalled':'pending'):completionVerified?'verified':session.status==='complete'?'unverified':'none';
   let reason=this.reason||'';
   if(!this.storageError&&this.platform==='hinge'&&this.screen?.kind==='accountLimit')
    reason=this.screen.reason+(hasPendingAction?' The last recorded Like is still unconfirmed.':'');
@@ -86,7 +94,108 @@ class MobileController{
   }else if(hasPendingAction&&!reason&&session.phase==='verifying previous action'){
    reason='The previous action is still being verified. No duplicate Like will be sent.';
   }
-  return {hasPendingAction,canResetCount:!this.busy&&this.resetCountReady(),pendingSkipOffer:offer?{token:offer.token,name:offer.name,expiresAt:offer.expiresAt}:null,platform:this.platform,resumeEpoch:this.resumeRevision,session,screen:this.screen,config:this.config,draft:this.draft,selectedPhoto:this.selectedPhoto,selectedPrompt:this.selectedPrompt||null,busy:this.busy,openerArmed:this.openerArmed,reason};
+  if(hasPendingAction&&!reason)reason=this.screen?.reason||'The previous action is unconfirmed. Waiting for two matching observations of the next profile; no Like will be repeated.';
+  if(!hasPendingAction&&!completionVerified&&session.status==='complete'&&!this.storageError)
+   reason=verifiedCount===null?'This saved run has no verified action history. Its recorded count is preserved.':
+    verifiedCount<session.count?'Some recorded actions remain unverified. The profile budget is exhausted; no replacement Likes will be sent.':reason;
+  return {hasPendingAction,pendingActionToken:this.pendingActionToken(),pendingAgeMs,verificationStatus,completionVerified,verifiedCount,canResetCount:!this.busy&&this.resetCountReady(),pendingSkipOffer:offer?{token:offer.token,name:offer.name,expiresAt:offer.expiresAt}:null,platform:this.platform,resumeEpoch:this.resumeRevision,session,screen:this.screen,config:this.config,draft:this.draft,selectedPhoto:this.selectedPhoto,selectedPrompt:this.selectedPrompt||null,busy:this.busy,openerArmed:this.openerArmed,reason};
+ }
+ pendingActionToken(){return this.lastAction?createHash('sha256').update(JSON.stringify([this.verificationInstance,this.lastAction,this.binding])).digest('hex'):null}
+ canRestoreVerification(){return this.loaded&&!this.shuttingDown&&this.verificationArmed&&!this.storageError&&Boolean(this.checkpointStore&&this.lastAction&&this.binding?.serial)&&
+  this.session.status==='complete'&&(this.session.reachedProfileLimit()||this.session.timeExpired())&&(this.visible||this.config.swipe.allowBackground)}
+ canVerifyAutomatically(){return this.canRestoreVerification()&&this.binding.serial===this.android.serial}
+ async restoreVerification(){
+  await this.load();if(!this.canRestoreVerification())return null;
+  const s=this.snapshot();return {binding:{...this.binding},expectedRunId:s.session.runId,expectedCount:s.session.count,expectedResumeEpoch:s.resumeEpoch,pendingActionToken:s.pendingActionToken};
+ }
+ async activateVerification(candidate){
+  if(!this.canRestoreVerification()||!isDeepStrictEqual(candidate?.binding,this.binding))throw Error('Saved verification device binding changed.');
+  this.assertVerification(candidate);
+  return this.enqueue(async t=>{
+   this.assertVerification(candidate);if(!this.canRestoreVerification())throw Error('Saved verification intent changed.');
+   const identity=await this.android.deviceIdentity();this.assert(t);this.assertVerification(candidate);
+   if(identity.serial!==this.binding.serial||(identity.avd||null)!==(this.binding.avd||null))throw Error('Saved verification device binding changed.');
+   this.scheduleVerification();
+  });
+ }
+ shutdown(){
+  if(this.shuttingDown)return;
+  const terminal=this.lastAction&&(this.session.reachedProfileLimit(this.reservedCount)||this.session.timeExpired());
+  this.verificationArmed=this.verificationArmed&&Boolean(terminal);this.shuttingDown=true;
+  clearTimeout(this.verificationTimer);this.verificationTimer=null;this.epoch++;this.invalidateResume();
+  this.abort.abort();this.abort=new AbortController();this.android.cancelInput();this.openerArmed=false;
+  this.session.pause();this.notify();
+ }
+ scheduleVerification(){
+  if(!this.canVerifyAutomatically()){clearTimeout(this.verificationTimer);this.verificationTimer=null;return}
+  if(this.verificationTimer||this.verificationQueued)return;
+  this.verificationTimer=setTimeout(async()=>{
+   this.verificationTimer=null;
+   if(!this.canVerifyAutomatically())return;
+   if(this.busy){this.scheduleVerification();return}
+   this.verificationQueued=true;
+   const s=this.snapshot(),data={expectedRunId:s.session.runId,expectedCount:s.session.count,expectedResumeEpoch:s.resumeEpoch,pendingActionToken:s.pendingActionToken};
+   try{await this.request('verifyPending',data)}catch(error){if(!this.storageError&&this.canVerifyAutomatically())this.reason='Final action verification is waiting for the original phone and a supported screen.';}
+   finally{this.verificationQueued=false;this.scheduleVerification()}
+  },30000);this.verificationTimer.unref?.();
+ }
+ assertVerification(data){
+  const s=this.session;
+  if(!data||typeof data.expectedRunId!=='string'||!data.expectedRunId||!Number.isSafeInteger(data.expectedCount)||
+   !Number.isSafeInteger(data.expectedResumeEpoch)||typeof data.pendingActionToken!=='string'||
+   !['paused','complete','error'].includes(s.status)||!this.lastAction||!this.loaded||this.shuttingDown||!this.checkpointStore||this.storageError||this.draft||
+   !this.binding?.serial||this.binding.serial!==this.android.serial||data.expectedRunId!==s.runId||data.expectedCount!==Math.max(s.count,this.reservedCount)||
+   data.expectedResumeEpoch!==this.resumeRevision||data.pendingActionToken!==this.pendingActionToken())
+   throw Error('The observed pending action changed. Read the current verification receipt before checking it.');
+ }
+ async verifyPending(data,t){
+  this.assertVerification(data);this.session.count=Math.max(this.session.count,this.reservedCount);this.persist();
+  const pending=this.lastAction,epoch=this.session.epoch;
+  const scope=()=>JSON.stringify([this.session.runId,this.session.count,this.session.endsAt,this.session.status,this.session.config,this.config,this.binding,
+   {...pending,refreshAttempted:undefined}]);const expected=scope();
+  const owned=()=>this.session.epoch===epoch&&this.resumeRevision===data.expectedResumeEpoch&&this.lastAction===pending&&scope()===expected&&!this.storageError&&!this.draft;
+  await this.consent(t);this.assert(t,owned);await this.verifyBinding(t);this.assert(t,owned);
+  const resolved=await this.reconcilePending(pending,t,owned,true);this.assert(t);
+  this.reason=resolved?'Previous action transition verified.':this.lastAction?.confirmation?.issued===false?
+   'A required confirmation remains unacknowledged. No confirmation was retried.':this.screen?.reason||'The previous action is still unconfirmed. Two matching transition observations are required; no Like was repeated.';
+  this.persist();return this.snapshot();
+ }
+ markActionIssued(action=this.lastAction){if(action&&this.lastAction===action){action.issued=true;this.persist()}}
+ observeRequiredConfirmation(screen){
+  const action=this.lastAction;if(!action||!screen)return false;
+  const required=this.platform==='hinge'?screen.kind==='likeOffer':screen.kind==='swipeConfirm'&&
+   screen.swipeDirection===(action.kind==='like'?'right':action.kind==='pass'?'left':null);
+  if(!required)return false;
+  // A directly submitted Like-offer control is already the guarded input. An
+  // additional offer discovered later must be recorded before any future proof.
+  if(screen.kind==='likeOffer'&&action.offerKey===screen.screenKey&&!action.confirmation)return true;
+  if(action.confirmation?.screenKey!==screen.screenKey){
+   action.confirmation={screenKey:screen.screenKey,issued:false};
+   if(screen.kind==='likeOffer')action.offerKey=screen.screenKey;
+   this.persist();
+  }
+  return true;
+ }
+ async confirmPendingAction(expected,control,t,valid){
+  const action=this.lastAction;if(!action)throw Error('The pending confirmation changed.');
+  const confirmation={screenKey:expected.screenKey,issued:false};
+  if(expected.kind==='likeOffer')action.offerKey=expected.screenKey;
+  action.confirmation=confirmation;this.persist();
+  const owned=()=>valid()&&this.lastAction===action&&action.confirmation===confirmation;
+  await this.fresh(expected,t,owned);this.assert(t,owned);
+  const onIssued=()=>{if(!confirmation.issued){confirmation.issued=true;this.persist()}};
+  await this.android.tapControl(control.bounds,()=>{try{this.assert(t,owned);return true}catch{return false}},onIssued);onIssued();this.assert(t,owned);
+ }
+ resolvePending(){
+  const action=this.lastAction,previous=this.completionVerification,progress=this.verificationProgress,loading=this.loadingFeedRelaunched;
+  if(!action)return;
+  const s=this.session;
+  const acknowledged=action.issued===true&&(!action.confirmation||action.confirmation.issued===true)&&action.runId===s.runId&&action.count===this.reservedCount&&action.sessionEndsAt===s.endsAt;
+  if(acknowledged&&progress?.runId===s.runId&&action.count===progress.count+1)this.verificationProgress={runId:s.runId,count:action.count};
+  this.completionVerification=acknowledged&&this.verificationProgress?.runId===s.runId&&this.verificationProgress.count===this.reservedCount&&this.reservedCount===s.config.maxSwipes?
+   {runId:s.runId,count:this.reservedCount,limit:s.config.maxSwipes,endsAt:s.endsAt,verifiedAt:this.session.now()}:null;
+  this.lastAction=null;this.loadingFeedRelaunched=false;
+  try{this.persist()}catch(error){this.lastAction=action;this.completionVerification=previous;this.verificationProgress=progress;this.loadingFeedRelaunched=loading;throw error}
  }
  resetCountReady(){
   const {session,binding}=this;
@@ -112,26 +221,35 @@ class MobileController{
   // An explicit new run retires an unsent review, including its spent browsing
   // allowances. A dispatched action has its separate pendingAction guard.
   delete candidate.rejectedPhoto;
+  candidate.completionVerification=null;candidate.verificationProgress=null;candidate.verificationArmed=false;
   // Commit the new counter before adopting it. A failed write leaves the old
   // run and its pending action intact; resetting never authorizes another input.
   try{this.checkpointStore.write(candidate)}catch(error){
    this.storageError=error.message;this.reason=error.message;throw Object.assign(error,{code:'MOBILE_STORAGE_FAILURE'});
   }
-  this.session.restore(candidate.session);this.reservedCount=0;this.rejectedPhoto=null;
+  this.session.restore(candidate.session);this.reservedCount=0;this.rejectedPhoto=null;this.completionVerification=null;this.verificationProgress=null;this.verificationArmed=false;
   this.epoch++;this.invalidateResume();this.abort.abort();this.abort=new AbortController();
   this.openerArmed=false;this.skipOffer=null;this.selectedPhoto=null;this.selectedPrompt=null;this.reviewContext=null;this.heldPromptRefresh=null;
   this.reason=this.lastAction?'Counter reset. The earlier action is still unconfirmed and will not be repeated.':'Counter reset. Start a new session when ready.';
   return this.snapshot();
  }
- checkpoint(){const session=this.session.checkpoint();session.count=Math.max(session.count,this.reservedCount);return {version:1,platform:this.platform,session,config:this.config,binding:this.binding,pendingAction:this.lastAction,...(this.rejectedPhoto?{rejectedPhoto:this.rejectedPhoto}:{}),recoveryAttempts:this.recoveryAttempts,nextFeedRefreshAt:this.nextFeedRefreshAt||0,nextFeedRetryAt:this.nextFeedRetryAt||0,nextHomeLaunchAt:this.nextHomeLaunchAt,loadingFeedRelaunched:this.loadingFeedRelaunched}}
+ checkpoint(){const session=this.session.checkpoint();session.count=Math.max(session.count,this.reservedCount);return {version:1,platform:this.platform,session,config:this.config,binding:this.binding,pendingAction:this.lastAction,completionVerification:this.completionVerification,verificationProgress:this.verificationProgress,verificationArmed:this.verificationArmed,...(this.rejectedPhoto?{rejectedPhoto:this.rejectedPhoto}:{}),recoveryAttempts:this.recoveryAttempts,nextFeedRefreshAt:this.nextFeedRefreshAt||0,nextFeedRetryAt:this.nextFeedRetryAt||0,nextHomeLaunchAt:this.nextHomeLaunchAt,loadingFeedRelaunched:this.loadingFeedRelaunched}}
  persist(){if(this.loaded&&this.checkpointStore){try{this.checkpointStore.write(this.checkpoint())}catch(error){this.storageError=error.message;throw Object.assign(error,{code:'MOBILE_STORAGE_FAILURE'})}}}
  notify(){
+  // Session.start publishes synchronously before its first await. The new UUID
+  // and empty verification ledger must enter storage in that same first record.
+  if(this.freshVerificationStart&&this.session.runId!==this.freshVerificationStart.previousRunId&&this.session.count===0&&this.session.status==='running'){
+   this.verificationProgress={runId:this.session.runId,count:0};this.completionVerification=null;
+  }
   try{this.persist()}catch(error){this.storageError=error.message;this.reason=error.message;if(this.session.status==='running'){this.session.epoch++;this.session.status='error';this.session.phase='error';this.session.error=error.message;this.session.controller?.abort()}}
   this.changed(this.snapshot());
+  this.scheduleVerification();
  }
  reserveAction(action,increment=1){
   this.rejectedPhoto=null;this.skipOffer=null;this.lastAction=action;
   if(this.session.status==='running')this.reservedCount=Math.max(this.session.count,this.reservedCount)+increment;
+  action.createdAt=this.session.now();this.completionVerification=null;
+  if(this.session.status==='running')Object.assign(action,{...(this.session.runId?{runId:this.session.runId}:{}),sessionEndsAt:this.session.endsAt,count:this.reservedCount});
   this.persist();
  }
  async verifyBinding(t){
@@ -141,6 +259,15 @@ class MobileController{
  }
  restoreCheckpoint(saved){
   if(!saved)return;
+  if(saved.verificationArmed!==undefined&&typeof saved.verificationArmed!=='boolean')throw Error('Invalid verification intent.');
+  const receipt=saved.completionVerification;
+  const progress=saved.verificationProgress;
+  if(progress&&(typeof progress.runId!=='string'||!progress.runId||progress.runId!==saved.session?.runId||!Number.isSafeInteger(progress.count)||progress.count<0||progress.count>saved.session?.count))throw Error('Invalid verified progress.');
+  if(receipt&&(!receipt.runId||!Number.isSafeInteger(receipt.count)||receipt.count<1||receipt.limit!==receipt.count||
+   !(receipt.endsAt===null||Number.isFinite(receipt.endsAt))||!Number.isFinite(receipt.verifiedAt)))throw Error('Invalid completion verification receipt.');
+  if(saved.pendingAction?.createdAt!==undefined&&(!Number.isFinite(saved.pendingAction.createdAt)||saved.pendingAction.createdAt<0))throw Error('Invalid pending action timestamp.');
+  const confirmation=saved.pendingAction?.confirmation;
+  if(confirmation&&(typeof confirmation.screenKey!=='string'||!confirmation.screenKey||typeof confirmation.issued!=='boolean'))throw Error('Invalid pending action confirmation.');
   if(saved.nextHomeLaunchAt!==undefined&&(!Number.isFinite(saved.nextHomeLaunchAt)||saved.nextHomeLaunchAt<0))throw Error('Mobile checkpoint is invalid. Repair it before starting.');
   if((saved.nextFeedRetryAt!==undefined&&(!Number.isFinite(saved.nextFeedRetryAt)||saved.nextFeedRetryAt<0))||(saved.nextFeedRefreshAt!==undefined&&(!Number.isFinite(saved.nextFeedRefreshAt)||saved.nextFeedRefreshAt<0))||saved.version!==1||saved.platform!==this.platform||!saved.session||!saved.config||!(saved.binding===null||(typeof saved.binding?.serial==='string'&&(!saved.binding.avd||typeof saved.binding.avd==='string')))||!Number.isInteger(saved.recoveryAttempts)||saved.recoveryAttempts<0||saved.recoveryAttempts>1||!(saved.pendingAction===null||(typeof saved.pendingAction?.identity==='string'&&typeof saved.pendingAction?.name==='string')))throw Error('Mobile checkpoint is invalid. Repair it before starting.');
   if(saved.loadingFeedRelaunched!==undefined&&typeof saved.loadingFeedRelaunched!=='boolean')throw Error('Mobile checkpoint is invalid. Repair it before starting.');
@@ -184,12 +311,13 @@ class MobileController{
   this.session.restore(saved.session);this.config=Config.normalize(saved.config);this.binding=saved.binding;this.lastAction=saved.pendingAction;this.reservedCount=this.session.count;this.recoveryAttempts=saved.recoveryAttempts;this.nextFeedRefreshAt=saved.nextFeedRefreshAt||0;this.nextFeedRetryAt=saved.nextFeedRetryAt||0;
   this.loadingFeedRelaunched=saved.loadingFeedRelaunched??false;
   this.nextHomeLaunchAt=saved.nextHomeLaunchAt??0;
+  this.completionVerification=receipt||null;this.verificationProgress=progress||null;this.verificationArmed=saved.verificationArmed===true;
   this.reason=this.lastAction?'An earlier action is uncertain. It will not be repeated.':this.session.status==='paused'?'Saved progress restored. Resume to revalidate the device and continue with the original limits.':'';
  }
  token(){return {epoch:this.epoch,serial:this.android.serial,inputEpoch:this.android.inputEpoch,signal:this.abort.signal}}
  assert(t,valid=()=>true){if(t.epoch!==this.epoch||t.serial!==this.android.serial||t.inputEpoch!==this.android.inputEpoch||!t.serial||t.signal.aborted||!valid())throw Error('Mobile action canceled: device, screen ownership, or session changed.');}
  invalidateResume(){this.resumeRevision++}
- invalidate(reason='Mobile context changed',{stop=false}={}){this.openerArmed=false;this.epoch++;this.invalidateResume();this.abort.abort();this.abort=new AbortController();this.android.cancelInput();stop?this.session.stop():this.session.pause();this.draft=null;this.selectedPhoto=null;this.selectedPrompt=null;this.reviewContext=null;this.screen=null;this.reason=reason;this.notify()}
+ invalidate(reason='Mobile context changed',{stop=false}={}){if(!this.loaded)this.coldControl={stop:stop||this.coldControl?.stop===true,reason};this.openerArmed=false;this.verificationArmed=false;this.epoch++;this.invalidateResume();this.abort.abort();this.abort=new AbortController();this.android.cancelInput();stop?this.session.stop():this.session.pause();this.draft=null;this.selectedPhoto=null;this.selectedPrompt=null;this.reviewContext=null;this.screen=null;this.reason=reason;this.notify()}
  drain(){return this.queue.catch(()=>{})}
  enqueue(fn,{session=false,alreadyRunning,editsPaused=false}={}){
   // An edit supersedes a pending resume immediately. Its completion also invalidates reads made while it was pending.
@@ -656,7 +784,15 @@ class MobileController{
    this.readFailures=0;this.reason='';
    if(this.screen?.kind==='empty')return {retryAfter:300000,phase:'waiting for profiles'};
   }catch(error){
-   this.assert(t);if(!valid())throw error;
+   this.assert(t);
+   // An issued final slot may finish the Session before its uncertain transition
+   // throws. Keep terminal verification alive without handing it another action.
+   if(this.lastAction&&this.session.status==='complete'&&!this.storageError&&!['MOBILE_STORAGE_FAILURE','MOBILE_DEVICE_CHANGED'].includes(error.code)){
+    this.session.count=Math.max(this.session.count,this.reservedCount);
+    this.reason=this.screen?.reason||'The final action is unconfirmed. Verification will continue without another Like.';
+    this.persist();return;
+   }
+   if(!valid())throw error;
    if(['MOBILE_STORAGE_FAILURE','MOBILE_DEVICE_CHANGED'].includes(error.code)||this.storageError)throw error;
    if(this.lastAction)return this.pendingWait(error);
    if(error.code==='MOBILE_PHOTO_MISMATCH')return {retryAfter:1000,phase:'waiting to reopen Discover'};
@@ -760,6 +896,7 @@ class MobileController{
     const saved=this.checkpointStore?.read();
     this.config=Config.normalize(s.mobileConfig?.[this.platform]||{});this.restoreCheckpoint(saved);
     const control=this.coldControl;
+    if(control)this.verificationArmed=false;
     if(control?.stop)this.session.stop();
     if(control)this.reason=control.reason;
     this.loaded=true;
@@ -768,6 +905,7 @@ class MobileController{
     try{
      if(this.checkpointStore&&(control||!isDeepStrictEqual(saved,this.checkpoint())))this.persist();
      if(!control&&!this.visible&&!this.config.swipe.allowBackground)this.invalidate('Paused while the app is hidden.');
+     this.scheduleVerification();
     }catch(error){this.loaded=false;throw error}
    })().finally(()=>{
     // A later retry can encounter a repaired or replaced checkpoint.
@@ -902,8 +1040,8 @@ class MobileController{
  }
  async tap(expected,control,t,valid=()=>true){if(!control)throw Error(expected.reason||'This action has no supported control on the current screen.');await this.fresh(expected,t,valid);this.assert(t,valid);await this.android.tapControl(control.bounds,()=>{try{this.assert(t,valid);return true}catch{return false}});this.assert(t,valid)}
  async finalTap(control,t,valid=()=>true,commit=()=>{},kind){
-  let issued=false;
-  const onIssued=()=>{if(issued)return;issued=true;commit()};
+  let issued=false;const action=this.lastAction;
+  const onIssued=()=>{if(issued)return;issued=true;commit();if(kind!=='message')this.markActionIssued(action)};
   try{await this.android.tapControl(control.bounds,()=>{try{this.assert(t,valid);return true}catch{return false}},onIssued);onIssued()}
   finally{if(issued)await this.record(kind)}
  }
@@ -957,24 +1095,30 @@ class MobileController{
   this.reviewContext={identity:s.identity,screenKey:s.screenKey,context:{name:s.name,bio:[...contexts].filter(Boolean).join('\n').slice(0,12000),history:[]}};this.notify();return s;
  }
  async reconcileBumble(original,t,valid){if(this.platform!=='bumble')return false;return this.reconcilePending(original,t,valid)}
- async reconcilePending(original,t,valid){
+ async reconcilePending(original,t,valid,verification=false){
   this.assert(t,valid);
   if(!this.lastAction||this.lastAction.identity!==original.identity||this.lastAction.name!==original.name)return false;
   await this.verifyBinding(t);this.assert(t,valid);
+  const pending=this.lastAction,session=this.session;
+  const observe=async()=>{
+   let observed=await this.read(t);this.assert(t,valid);
+   if(this.platform==='bumble')observed=await this.dismissBumbleReminder(observed,t,valid);this.assert(t,valid);
+   if(this.observeRequiredConfirmation(observed))throw transientError('The required confirmation remains protected.','MOBILE_CONFIRMATION_PENDING');
+   return observed;
+  };
+  try{
   // Observe the stalled original card again. No swipe, Like, or message is retried.
   const changeKey=observed=>observed.kind==='empty'?'empty':observed.kind==='profile'&&observed.identity&&observed.identity!==original.identity&&(observed.name!==original.name||(this.platform==='bumble'&&distinctBumbleProfile(original,observed)))?JSON.stringify([observed.identity,observed.name,observed.profileDiscriminator]):null;
-  let current=await this.read(t);this.assert(t,valid);
-  if(this.platform==='bumble')current=await this.dismissBumbleReminder(current,t,valid);
-  const pending=this.lastAction,session=this.session;
+  let current=await observe();
   const unidentified=card=>card.kind==='profile'&&card.name&&card.name!==original.name&&!card.identity&&
    (card.photos||[]).every(p=>p.key&&p.bounds&&!p.like&&!p.text)&&!card.prompts?.length&&Boolean(card.reviewScrollSurface)&&!card.controls?.composer&&!card.controls?.sendLike&&!card.composerText?.trim();
   if(this.platform==='hinge'&&this.loaded&&this.checkpointStore&&pending?.kind==='like'&&unidentified(current)&&
-     this.config.swipe.scrollProfile&&session.status==='running'&&session.now()>=(this.nextFeedRefreshAt||0)){
+     this.config.swipe.scrollProfile&&(verification||session.status==='running')&&session.now()>=(this.nextFeedRefreshAt||0)){
    const priorValid=valid,epoch=session.epoch,name=current.name;
    const scope=()=>JSON.stringify([session.runId,session.count,this.reservedCount,session.endsAt,session.config,this.config,this.binding,pending]);
    const expected=scope();
-   const owned=()=>priorValid()&&session.epoch===epoch&&session.status==='running'&&scope()===expected&&
-    this.lastAction===pending&&session.count===this.reservedCount&&!session.timeExpired()&&!session.reachedProfileLimit()&&
+   const owned=()=>priorValid()&&session.epoch===epoch&&(verification||session.status==='running')&&scope()===expected&&
+    this.lastAction===pending&&session.count===this.reservedCount&&(verification||(!session.timeExpired()&&!session.reachedProfileLimit()))&&
     !this.draft&&!this.storageError&&(this.visible||(this.config.swipe.allowBackground&&session.config.allowBackground))&&
     this.observedForeground==='co.hinge.app'&&this.screen?.kind==='profile'&&this.screen.name===name&&
     !this.screen.controls?.composer&&!this.screen.controls?.sendLike&&!this.screen.composerText?.trim()&&
@@ -992,12 +1136,12 @@ class MobileController{
   if(this.platform==='bumble')for(let i=0;current.kind==='profile'&&current.actionStrategy==='footer'&&!current.identity&&i<24;i++){
    await this.fresh(current,t,valid);this.assert(t,valid);
    await this.android.scrollProfile({fraction:.65,direction:'down',duration:400},()=>{try{this.assert(t,valid);return true}catch{return false}});
-   await this.pauseFor(450,t);this.assert(t,valid);current=await this.read(t);this.assert(t,valid);
+   await this.pauseFor(450,t);this.assert(t,valid);current=await observe();
    if(current.footerScrollSurface)return false;
   }
   const late=changeKey(current);
-  const resolved=()=>{this.lastAction=null;this.loadingFeedRelaunched=false;this.persist();return true};
-  if(late){await this.pauseFor(1000,t);this.assert(t,valid);const confirmed=await this.read(t);this.assert(t,valid);if(changeKey(confirmed)!==late)return false;return resolved();}
+  const resolved=()=>{this.resolvePending();return true};
+  if(late){await this.pauseFor(1000,t);this.assert(t,valid);const confirmed=await observe();if(changeKey(confirmed)!==late)return false;return resolved();}
   if(!this.android.refreshFeed||this.session.now()<(this.nextFeedRefreshAt||0))return false;
   // A changed photo cannot prove a new person, but it must not prevent a read-only refresh.
   const stalledProfile=current.kind==='profile'&&Boolean(current.identity)&&current.name===original.name;
@@ -1011,8 +1155,8 @@ class MobileController{
   const emptySheet=card=>card.kind==='blocked'&&/^[a-f0-9]{64}$/.test(card.emptySheetKey)&&!card.name&&!card.identity&&
    !card.photos?.length&&!card.prompts?.length&&!Object.values(card.controls||{}).some(Boolean)&&!card.composerText?.trim();
   const pendingRefreshOwner=()=>this.platform==='hinge'&&this.loaded&&this.checkpointStore&&pending?.kind==='like'&&
-   this.isManagedPhone(this.binding)&&session.status==='running'&&session.count===this.reservedCount&&
-   !session.timeExpired()&&!session.reachedProfileLimit()&&this.config.mode==='like'&&
+   this.isManagedPhone(this.binding)&&(verification||session.status==='running')&&session.count===this.reservedCount&&
+   (verification||(!session.timeExpired()&&!session.reachedProfileLimit()))&&this.config.mode==='like'&&
    this.config.swipe.likeRatio===1&&session.config.likeRatio===1&&!this.config.autoOpeners&&!this.config.autoSend&&
    !this.draft&&!this.storageError&&(this.visible||(this.config.swipe.allowBackground&&session.config.allowBackground));
   let beforeStop,sheetRecovery=false;
@@ -1025,7 +1169,7 @@ class MobileController{
    const expected=scope(),owned=()=>priorValid()&&session.epoch===epoch&&this.lastAction===pending&&scope()===expected&&pendingRefreshOwner();
    beforeStop=async()=>{
     this.assert(t,owned);await this.consent(t);await this.verifyBinding(t);
-    const observed=await this.read(t);this.assert(t,owned);
+    const observed=await observe();this.assert(t,owned);
     // Timers may change screenKey. Revalidate native ownership instead; a newly
     // identified card aborts relaunch and returns to ordinary two-read reconciliation.
     if(this.observedForeground!=='co.hinge.app'||!sameEndpoint(observed))
@@ -1045,14 +1189,21 @@ class MobileController{
   await this.android.refreshFeed(this.platform,()=>{try{this.assert(t,valid);return true}catch{return false}},ms=>this.wait(ms,t.signal),beforeStop);this.assert(t,valid);
   let candidate=null;
   for(let i=0;i<6;i++){
-   await this.pauseFor(1000,t);this.assert(t,valid);let observed=await this.read(t);this.assert(t,valid);
-   if(this.platform==='bumble')observed=await this.dismissBumbleReminder(observed,t,valid);this.assert(t,valid);
+   await this.pauseFor(1000,t);this.assert(t,valid);const observed=await observe();
    const key=sheetRecovery&&observed.kind!=='profile'?null:changeKey(observed);
    if(key&&key===candidate)return resolved();
    candidate=key;
    if(observed.kind!=='blocked'&&!key)return false;
   }
   return false;
+  }catch(error){
+   this.assert(t);if(this.storageError||error.code==='MOBILE_STORAGE_FAILURE')throw error;
+   if(error.code==='MOBILE_CONFIRMATION_PENDING')return false;
+   // Fresh-read or bounded-navigation helpers stop immediately on a new sheet.
+   // Preserve that observation even when it interrupted their original proof.
+   if(this.lastAction===pending&&this.observeRequiredConfirmation(this.screen))return false;
+   throw error;
+  }
  }
  async footerBumble(kind,original,t,valid,commit){
   if(this.config.mode!=='like')throw Error('Choose plain Likes for Bumble.');
@@ -1073,7 +1224,7 @@ class MobileController{
   }
   if(!s.controls?.[key])throw transientError('Bumble ordinary Like footer was not reached within the review limit.');
   s=await this.fresh(s,t,valid);this.assert(t,valid);
-  this.reserveAction({identity:original.identity,name:original.name,profileDiscriminator:original.profileDiscriminator||null});
+  this.reserveAction({kind,identity:original.identity,name:original.name,profileDiscriminator:original.profileDiscriminator||null});
   let issued=false;try{await this.finalTap(s.controls[key],t,valid,()=>{issued=true},kind);this.assert(t,valid);await this.transition(original,t,valid)}finally{if(issued)commit()}
   return this.snapshot();
  }
@@ -1082,37 +1233,26 @@ class MobileController{
   this.supported(s,['profile']);const control=kind==='like'?s.controls.like:s.controls.skip,direction=kind==='like'?'right':'left';
   if(control?.direction!==direction)throw Error('The Bumble swipe card is not verified.');
   await this.fresh(s,t,valid);let issuedCount=0,confirmed=false,reminderDismissed=false;
-  const same=after=>after.kind===s.kind&&after.name===s.name&&after.identity===s.identity&&after.screenKey===s.screenKey;
-  const budget=()=>this.session.status==='running'&&!this.session.reachedProfileLimit(this.session.count+issuedCount)&&!this.session.timeExpired();
   try{
-   for(let attempt=0;attempt<2;attempt++){
     let issued=false;
-    const onIssued=()=>{if(!issued){issued=true;issuedCount++}};
-    this.reserveAction({identity:s.identity,name:s.name,profileDiscriminator:s.profileDiscriminator||null});
+    const onIssued=()=>{if(!issued){issued=true;issuedCount++;this.markActionIssued()}};
+    this.reserveAction({kind,identity:s.identity,name:s.name,profileDiscriminator:s.profileDiscriminator||null});
     await this.android.swipeProfile(direction,control.bounds,()=>{try{this.assert(t,valid);return true}catch{return false}},onIssued);onIssued();
-    let stable=0,retrySafe=true,candidate=null,candidateReads=0;
+    let candidate=null,candidateReads=0;
     for(let i=0;i<5;i++){
      await this.wait(700,t.signal);this.assert(t,valid);let after=await this.read(t);this.assert(t,valid);
      if(dismissibleBumbleScreens.has(after.kind)){
-      retrySafe=false;if(reminderDismissed)throw Error('Bumble popup reappeared. No further action was attempted.');
+      if(reminderDismissed)throw Error('Bumble popup reappeared. No further action was attempted.');
       reminderDismissed=true;after=await this.dismissBumbleReminder(after,t,valid);
      }
-     if(after.kind==='swipeConfirm'&&after.swipeDirection===direction&&!confirmed){confirmed=true;retrySafe=false;await this.tap(after,after.controls.confirm,t,valid);continue;}
-     if(after.kind==='profile'&&after.identity&&after.identity!==s.identity&&after.name!==s.name){this.lastAction=null;return this.snapshot()}
-     if(distinctBumbleProfile(s,after)){
-      const key=JSON.stringify([after.identity,after.profileDiscriminator]);candidateReads=key===candidate?candidateReads+1:1;candidate=key;retrySafe=false;
-      if(candidateReads>=2){this.lastAction=null;return this.snapshot()}
+     if(after.kind==='swipeConfirm'&&after.swipeDirection===direction&&!confirmed){confirmed=true;candidate=null;candidateReads=0;await this.confirmPendingAction(after,after.controls.confirm,t,valid);continue;}
+     if(after.kind==='empty'||(after.kind==='profile'&&after.identity&&after.identity!==s.identity&&after.name!==s.name)||distinctBumbleProfile(s,after)){
+      const key=JSON.stringify([after.kind,after.identity,after.name,after.profileDiscriminator]);candidateReads=key===candidate?candidateReads+1:1;candidate=key;
+      if(candidateReads>=2){this.resolvePending();return this.snapshot()}
      }else{candidate=null;candidateReads=0}
-     if(after.kind==='empty'){this.lastAction=null;return this.snapshot()}
      if(after.kind==='blocked')throw Error('Bumble action transition requires attention. '+after.reason);
-     if(same(after))stable++;else{stable=0;retrySafe=false}
     }
-    // Only the original card, stable across independent reads, permits one more input.
-    // Any intervening dialog, unknown screen, or changed identity makes retry unsafe.
-    if(attempt||confirmed||!retrySafe||stable<2||!budget())break;
-    const beforeRetry=await this.fresh(s,t,valid);this.assert(t,valid);
-    if(!same(beforeRetry)||!budget())break;
-   }
+   // An unchanged card is an uncertain result, never permission to charge another gesture.
    if(await this.reconcileBumble(s,t,valid))return this.snapshot();
    throw Error('Could not confirm the Bumble swipe transition. It will not be retried on this profile.');
   }finally{if(issuedCount){commit(issuedCount);for(let i=0;i<issuedCount;i++)await this.record(kind)}}
@@ -1352,19 +1492,20 @@ class MobileController{
  } async record(kind){await this.service.request('record',{kind,detail:this.platform==='hinge'?'Hinge desktop':'Bumble desktop'})}
  async transition(before,t,valid=()=>true,allowOffer=false){
   let offerHandled=false,evidenceChecked=false,last,candidate=null,candidateReads=0;
+  const legacy=this.verificationProgress?.runId!==this.session.runId;
   for(let i=0;i<(allowOffer?6:3);i++){
    await this.wait(700,t.signal);this.assert(t,valid);let after=await this.read(t);this.assert(t,valid);
    if(!evidenceChecked&&after.kind==='profile'&&!after.identity&&after.name&&after.name!==before.name){evidenceChecked=true;after=await this.identifyProfile(after,t,valid);}
    if(this.platform==='bumble'&&dismissibleBumbleScreens.has(after.kind))after=await this.dismissBumbleReminder(after,t,valid);
    last=after;
-   if(this.platform==='bumble'&&distinctBumbleProfile(before,after)){const key=JSON.stringify([after.identity,after.profileDiscriminator]);candidateReads=key===candidate?candidateReads+1:1;candidate=key;if(candidateReads>=2){this.lastAction=null;return}}else{candidate=null;candidateReads=0}
-   if(after.kind==='empty'){this.lastAction=null;return}
+   const changed=after.kind==='empty'||(this.platform==='bumble'&&distinctBumbleProfile(before,after))||
+    ((after.kind==='profile'||(legacy&&before.kind!=='likeOffer'&&after.kind==='like'))&&after.identity&&(legacy||after.identity!==before.identity)&&after.name!==before.name)||
+    (legacy&&after.kind==='conversation'&&after.identity&&after.identity!==before.identity);
+   if(changed){const key=JSON.stringify([after.kind,after.identity,after.name,after.profileDiscriminator]);candidateReads=key===candidate?candidateReads+1:1;candidate=key;if(candidateReads>=2){this.resolvePending();return}}else{candidate=null;candidateReads=0}
    if(after.kind==='likeOffer'&&allowOffer&&!offerHandled){
-    offerHandled=true;if(this.lastAction){this.lastAction.offerKey=after.screenKey;this.persist();}
-    await this.tap(after,after.controls.sendLike,t,valid);continue;
+    offerHandled=true;candidate=null;candidateReads=0;
+    await this.confirmPendingAction(after,after.controls.sendLike,t,valid);continue;
    }
-   if((after.kind==='profile'||(before.kind!=='likeOffer'&&after.kind==='like'))&&after.identity&&after.name!==before.name){this.lastAction=null;return}
-   if(after.kind==='conversation'&&after.identity!==before.identity){this.lastAction=null;return}
   }
   throw Error('Could not confirm the action transition. It will not be retried on this profile.'+(last?.reason?' '+last.reason:''));
  }
@@ -1382,7 +1523,7 @@ class MobileController{
   this.reserveAction(action);
   const reserved=previewScope?()=>previewScope.reserved(action):valid;
   const current=()=>reserved()&&(!nativeTransaction||(this.screen===fresh&&JSON.stringify(fresh)===formStamp));
-  let issued=false;const onIssued=()=>{issued=true};
+  let issued=false;const onIssued=()=>{if(!issued){issued=true;this.markActionIssued(action)}};
   try{
    this.assert(t,current);
    await this.android.tapControl(screen.controls.sendLike.bounds,()=>{try{this.assert(t,current);return true}catch{return false}},onIssued);onIssued();
@@ -1391,11 +1532,14 @@ class MobileController{
   return this.snapshot();
  }
  async act(kind,t,valid=()=>true,commit=()=>{},prepared){
-  if(!['like','pass'].includes(kind))throw Error('Unknown mobile action.');await this.load(t);await this.consent(t);await this.verifyBinding(t);let s=prepared||await this.read(t);this.supported(s,kind==='like'?['profile','like','likeOffer']:['profile','like']);
+  if(!['like','pass'].includes(kind))throw Error('Unknown mobile action.');await this.load(t);
+  if(this.lastAction&&this.session.runId&&this.session.status!=='running')throw Error('Verify the pending action before submitting another manual profile action.');
+  if(this.session.runId&&(this.session.reachedProfileLimit(Math.max(this.session.count,this.reservedCount))||this.session.timeExpired()))throw Error('This run reached its profile or time limit. Reset or start an authorized new run before another action.');
+  await this.consent(t);await this.verifyBinding(t);let s=prepared||await this.read(t);this.supported(s,kind==='like'?['profile','like','likeOffer']:['profile','like']);
   if(this.lastAction&&(this.lastAction.identity===s.identity||this.lastAction.name===s.name||(s.kind==='likeOffer'&&this.lastAction.offerKey===s.screenKey))){
    if(this.platform!=='bumble'||!distinctBumbleProfile(this.lastAction,s))throw Error('An action was already attempted on this profile. Its result is uncertain; change profiles manually before continuing.');
    // A late transition must be independently re-read before releasing its guard.
-   s=await this.fresh(s,t,valid);if(!distinctBumbleProfile(this.lastAction,s))throw Error('Profile evidence changed; the previous action remains uncertain.');this.lastAction=null;
+   s=await this.fresh(s,t,valid);if(!distinctBumbleProfile(this.lastAction,s))throw Error('Profile evidence changed; the previous action remains uncertain.');this.resolvePending();
   }
   if(this.platform==='bumble')return s.actionStrategy==='footer'?this.footerBumble(kind,s,t,valid,commit):this.swipeBumble(kind,s,t,valid,commit);
   if(s.kind==='like'&&this.platform==='hinge'&&this.loaded&&this.checkpointStore&&this.session.status==='running'&&
@@ -1544,6 +1688,10 @@ class MobileController{
  async request(action,data={}){
   if(action==='status'){await this.load();return this.snapshot()}
   if(action==='watch')return this.watch();
+  if(action==='verifyPending'){
+   await this.load();this.assertVerification(data);
+   return this.enqueue(t=>this.verifyPending(data,t));
+  }
   if(action==='resetCount'){
    this.assertResetCount(data);
    return this.enqueue(t=>this.resetCount(data,t));
@@ -1600,6 +1748,7 @@ class MobileController{
    if(action==='start'){
     const session=this.session;
     if(alreadyRunning?.())return this.snapshot();
+    if(session.status==='complete'&&this.lastAction)throw Error('The final action remains unconfirmed. Verify it before starting another run.');
     if(this.busy&&session.status==='running')throw Error('Session is already running.');
     await this.consent(t);await this.verifyBinding(t);
     const resuming=['error','paused'].includes(session.status);
@@ -1622,7 +1771,11 @@ class MobileController{
     if(!this.visible&&!this.config.swipe.allowBackground)throw Error('Show the app before starting this session.');
     this.assert(t);if(alreadyRunning?.())return this.snapshot();
     if(session.status!=='paused'){this.reservedCount=0;this.recoveryAttempts=0;this.readFailures=0;}
-    this.persist();this.assert(t);session.start(this.config.swipe);
+    const freshRun=session.status!=='paused';
+    this.verificationArmed=true;this.assert(t);
+    this.freshVerificationStart=freshRun?{previousRunId:session.runId}:null;
+    try{session.start(this.config.swipe)}finally{this.freshVerificationStart=null;}
+    if(this.storageError)throw Object.assign(Error(this.storageError),{code:'MOBILE_STORAGE_FAILURE'});
     if(guarded&&session.status!=='running')throw Error('The requested run did not resume.');
     await this.record('session');this.assert(t);
     this.openerArmed=this.config.autoOpeners===true;return this.snapshot();

@@ -1209,6 +1209,75 @@ test('partial native fragments expose only verified wheel geometry and never tur
  assert.equal(read(feed(),{foreground:'other.app'}).kind,'blocked');
 });
 
+test('captioned native video exposes navigation without identity or voting controls',()=>{
+ const {captionedVideo}=require('./fixtures/hinge-captioned-video.cjs'),xml=captionedVideo();
+ for(const sample of [xml,xml.replace('class="rol"','class="ycl"')]){
+  const s=read(sample,{photoIdentity:'0123456789abcdef'});
+  assert.equal(s.kind,'profile');assert.equal(s.identity,null);
+  assert.deepEqual(s.photos,[]);assert.deepEqual(s.prompts,[]);
+  assert.ok(Object.values(s.controls).every(value=>value===null));
+  assert.deepEqual(s.reviewScrollSurface,{x:40,y:455,width:640,height:640});
+  assert.deepEqual(s.scrollSurface,s.reviewScrollSurface);
+ }
+ const doubled=read(xml.replace(/\[(\d+),(\d+)\]\[(\d+),(\d+)\]/g,(_,a,b,c,d)=>`[${a*2},${b*2}][${c*2},${d*2}]`));
+ assert.deepEqual(doubled.reviewScrollSurface,{x:80,y:910,width:1280,height:1280});
+ assert.equal(doubled.identity,null);assert.ok(Object.values(doubled.controls).every(value=>value===null));
+});
+test('full-width captioned video keeps its Like inside the media card rather than the scroll viewport',()=>{
+ const {captionedVideo}=require('./fixtures/hinge-captioned-video.cjs');
+ const xml=captionedVideo().replaceAll('[40,455][680,1095]','[0,455][720,1112]')
+  .replaceAll('[40,351][680,1095]','[0,351][720,1112]').replaceAll('[40,207][680,1280]','[0,207][720,1280]');
+ const owned=read(xml);
+ assert.deepEqual(owned.reviewScrollSurface,{x:0,y:455,width:720,height:657});
+ assert.equal(owned.identity,null);assert.ok(Object.values(owned.controls).every(value=>value===null));
+ const controls=xml.match(/<node resource-id="caption-controls"[^>]*><node[^>]*><node[^>]*><\/node><\/node><\/node>/)[0];
+ const detached=xml.replace(controls,'').replace('</node><node resource-id="caption-discover"',
+  controls+'</node><node resource-id="caption-discover"');
+ assert.notEqual(detached,xml);
+ const s=read(detached);
+ assert.equal(s.kind,'profile');assert.equal(s.identity,null);
+ assert.equal(s.reviewScrollSurface,null);assert.ok(!s.scrollSurface);
+ assert.ok(Object.values(s.controls).every(value=>value===null));
+});
+test('captioned video navigation requires a tightly bounded owner and its own video button',()=>{
+ const {captionedVideo}=require('./fixtures/hinge-captioned-video.cjs'),xml=captionedVideo();
+ const button=xml.match(/<node resource-id="caption-like"[^>]*><\/node>/)[0];
+ const variants=[
+  xml.replaceAll('[40,351][680,1095]','[40,250][680,1095]'),
+  xml.replaceAll('[40,351][680,1095]','[0,351][720,1095]'),
+  xml.replaceAll('[40,351][680,1095]','[40,351][680,1100]'),
+  xml.replace('[564,979][660,1075]','[564,360][660,456]'),
+  xml.replace(button,'').replace('</hierarchy>',button+'</hierarchy>'),xml.replace(button,button+button),
+  xml.replace('Like video prompt','Like video'),xml.replace('Like video prompt','Like photo prompt'),
+  xml.replace('Example&apos;s video','Other&apos;s video'),
+ ];
+ for(const sample of variants){
+  assert.notEqual(sample,xml);const s=read(sample);
+  assert.ok(!s.reviewScrollSurface);assert.ok(!s.scrollSurface);assert.equal(s.controls.like,null);
+ }
+});
+test('captioned video navigation rejects interactive players and obstacles in the gesture lane',()=>{
+ const {captionedVideo}=require('./fixtures/hinge-captioned-video.cjs'),xml=captionedVideo();
+ const mutate=(id,from,to)=>xml.replace(new RegExp('(<node resource-id="'+id+'"[^>]*?)'+from),(_,prefix)=>prefix+to);
+ const variants=[
+  mutate('caption-player','clickable="false"','clickable="true"'),
+  mutate('caption-player','focusable="false"','focusable="true"'),
+  mutate('caption-video','clickable="false"','clickable="true"'),
+  mutate('caption-frame','class="android.widget.FrameLayout"','class="android.view.View"'),
+  mutate('caption-texture','class="android.view.TextureView"','class="android.widget.EditText"'),
+  mutate('caption-player','class="rol"','class="UnknownPlayer"'),
+  xml.replace('[48,463][144,559]','[300,463][396,559]'),
+  xml.replace('[40,948][164,1072]','[300,948][424,1072]'),
+  mutate('caption-discover','selected="true"','selected="false"'),
+  mutate('caption-viewport','scrollable="true"','scrollable="false"'),
+ ];
+ for(const sample of variants){
+  assert.notEqual(sample,xml);const s=read(sample);
+  assert.ok(!s.reviewScrollSurface);assert.ok(!s.scrollSurface);assert.equal(s.controls.like,null);
+ }
+ assert.equal(read(xml,{foreground:'other.app'}).kind,'blocked');
+});
+
 test('native video review exposes only an inert scroll surface, never identity or a voting target',()=>{
  const {videoDiscover}=require('./fixtures/hinge-video-discover.cjs');
  for(const top of [488,347]){

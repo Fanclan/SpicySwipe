@@ -122,6 +122,285 @@ function setup(initial=screen(),extra={}){
  const c=new Controller({android,service,platform:'hinge',readScreen:xml=>xml,changed:s=>changes.push(s),random:()=>0.5,wait:async()=>{},...extra});
  return {c,android,calls,changes,set:s=>current=s,settings:s=>settings=s};
 }
+
+async function verificationFixture({platform='hinge',count=1000,status='complete',issued=true,armed=false}={}){
+ let saved;
+ const x=setup(screen({name:'Next',identity:'next-profile',screenKey:'next'}),{platform,
+  checkpointStore:{read:()=>saved,write:value=>{saved=structuredClone(value)}}});
+ await x.c.request('config',{swipe:{maxSwipes:1000,sessionMinutes:null,likeRatio:1,allowBackground:true}});
+ Object.assign(x.c.session,{status,phase:status,runId:'verification-run',count,endsAt:null,config:{...x.c.config.swipe},completionReason:status==='complete'?'limit':''});
+ x.c.binding={serial:x.android.serial,avd:'Test'};x.android.deviceIdentity=async()=>({...x.c.binding});
+ x.c.reservedCount=count;x.c.verificationArmed=armed;
+ x.c.verificationProgress={runId:'verification-run',count:count-1};
+ x.c.lastAction={kind:'like',identity:'previous-profile',name:'Previous',runId:'verification-run',sessionEndsAt:null,count,createdAt:Date.now()-180000,issued};
+ x.c.persist();
+ const receipt=()=>{const s=x.c.snapshot();return {expectedRunId:s.session.runId,expectedCount:s.session.count,expectedResumeEpoch:s.resumeEpoch,pendingActionToken:s.pendingActionToken}};
+ return {...x,saved:()=>saved,receipt};
+}
+
+test('mobile final verification requires two matching reads, keeps the cap and saves its receipt',async()=>{
+ const x=await verificationFixture();let reads=0;
+ x.android.hierarchy=async()=>{reads++;assert.ok(x.saved().pendingAction);return {xml:screen({name:'Next',identity:'next-profile',screenKey:'next'}),foreground:'co.hinge.app'}};
+ const before=x.c.snapshot();assert.equal(before.completionVerified,false);assert.equal(before.verificationStatus,'stalled');
+ assert.ok(before.pendingAgeMs>=180000);assert.match(before.pendingActionToken,/^[a-f0-9]{64}$/);
+ const result=await x.c.request('verifyPending',x.receipt());
+ assert.equal(reads,2);assert.equal(result.hasPendingAction,false);assert.equal(result.completionVerified,true);
+ assert.equal(result.session.count,1000);assert.equal(result.session.runId,'verification-run');assert.equal(result.session.endsAt,null);
+ assert.equal(x.saved().pendingAction,null);assert.equal(x.saved().completionVerification.count,1000);assert.deepEqual(x.calls,[]);
+ const restored=setup(screen(),{checkpointStore:{read:x.saved,write:()=>{}}});
+ assert.equal((await restored.c.request('status')).completionVerified,true);
+});
+
+test('mobile verification preserves unknown, same and changing transitions without action 1001',async()=>{
+ for(const mode of ['same','unknown','changing']){
+  const x=await verificationFixture();let reads=0;
+  x.android.refreshFeed=undefined;
+  x.android.hierarchy=async()=>({xml:mode==='same'?screen({name:'Previous',identity:'previous-profile'}):mode==='unknown'?screen({kind:'blocked',identity:null,reason:'Unknown layout'}):screen({name:'Next',identity:++reads===1?'next-one':'next-two'}),foreground:'co.hinge.app'});
+  const guard=structuredClone(x.c.lastAction),result=await x.c.request('verifyPending',x.receipt());
+  assert.equal(result.completionVerified,false,mode);assert.equal(result.hasPendingAction,true,mode);
+  assert.deepEqual(x.saved().pendingAction,guard,mode);assert.equal(x.saved().session.count,1000,mode);assert.deepEqual(x.calls,[],mode);
+ }
+});
+
+test('explicit paused verification reconciles a captioned video without resuming or counting',async()=>{
+ const {captionedVideo}=require('./fixtures/hinge-captioned-video.cjs'),parse=require('../desktop/mobile-screen.cjs').readScreen;
+ const x=await verificationFixture({count:387,status:'paused',issued:false});let moves=0,identified=0;
+ x.c.readScreen=(xml,o)=>typeof xml==='string'?parse(xml,o):xml;
+ x.android.hierarchy=async()=>{if(moves){identified++;assert.ok(x.saved().pendingAction)}return {xml:moves?screen({name:'Example',identity:'identified-next',screenKey:'next'}):captionedVideo(),foreground:'co.hinge.app'}};
+ x.android.scrollProfile=async(options,valid)=>{assert.equal(valid(),true);assert.deepEqual(options.surface,{x:40,y:455,width:640,height:640});assert.ok(x.saved().pendingAction);moves++};
+ x.android.refreshFeed=async()=>assert.fail('The verified video route needs no relaunch');
+ const result=await x.c.request('verifyPending',x.receipt());
+ assert.equal(moves,1);assert.equal(identified,2);assert.equal(result.session.status,'paused');assert.equal(result.session.count,387);
+ assert.equal(result.hasPendingAction,false);assert.equal(result.completionVerified,false);assert.deepEqual(x.calls,[]);
+});
+
+test('mobile verification rejects stale receipts and cancels on Pause, Stop and device changes',async()=>{
+ for(const key of ['expectedRunId','expectedCount','expectedResumeEpoch','pendingActionToken']){
+  const x=await verificationFixture();x.android.hierarchy=async()=>assert.fail('Stale receipt cannot read');
+  const data=x.receipt();data[key]=typeof data[key]==='number'?data[key]+1:'stale';
+  await assert.rejects(x.c.request('verifyPending',data),/changed|observed|receipt/i);assert.ok(x.saved().pendingAction);
+ }
+ for(const action of ['pause','stop','device']){
+  const x=await verificationFixture(),gate=deferred();let reads=0;
+  x.android.hierarchy=async()=>{reads++;await gate.promise;return {xml:screen({name:'Next',identity:'next'}),foreground:'co.hinge.app'}};
+  const job=x.c.request('verifyPending',x.receipt());await new Promise(r=>setImmediate(r));
+  if(action==='device')x.android.serial='another';else await x.c.request(action);
+  gate.resolve();await assert.rejects(job,/cancel|changed/i);assert.equal(reads,1);assert.ok(x.saved().pendingAction);assert.deepEqual(x.calls,[]);
+ }
+});
+
+test('failed verification persistence keeps the pending guard and cannot report verified completion',async()=>{
+ const x=await verificationFixture(),guard=structuredClone(x.c.lastAction),write=x.c.checkpointStore.write;
+ x.c.checkpointStore.write=value=>{if(!value.pendingAction)throw Error('Checkpoint unavailable');write(value)};
+ await assert.rejects(x.c.request('verifyPending',x.receipt()),/Checkpoint unavailable/);
+ assert.deepEqual(x.c.lastAction,guard);assert.deepEqual(x.saved().pendingAction,guard);
+ assert.equal(x.c.snapshot().completionVerified,false);assert.equal(x.c.session.count,1000);assert.deepEqual(x.calls,[]);
+});
+
+test('legacy and unacknowledged actions may reconcile but cannot invent a verified thousand',async()=>{
+ for(const mode of ['legacy','unacknowledged','expired']){
+  const x=await verificationFixture({issued:mode==='expired',count:mode==='expired'?31:1000});
+  if(mode==='legacy'){delete x.c.lastAction.issued;delete x.c.lastAction.createdAt;delete x.c.lastAction.count;x.c.verificationProgress=null;}
+  if(mode==='expired'){x.c.session.config.sessionMinutes=1;x.c.config.swipe.sessionMinutes=1;x.c.session.endsAt=Date.now()-1000;x.c.lastAction.sessionEndsAt=x.c.session.endsAt;x.c.session.completionReason='time';}
+  const result=await x.c.request('verifyPending',x.receipt());assert.equal(result.hasPendingAction,false,mode);assert.equal(result.completionVerified,false,mode);assert.deepEqual(x.calls,[],mode);
+ }
+});
+
+test('server terminal verification runs without a browser and explicit pause disarms restored work',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const x=await verificationFixture({armed:true});x.c.notify();
+ t.mock.timers.tick(30000);await new Promise(r=>setImmediate(r));await x.c.drain();
+ assert.equal(x.c.snapshot().completionVerified,true);assert.equal(x.c.session.count,1000);assert.deepEqual(x.calls,[]);
+ const y=await verificationFixture({armed:true});y.c.notify();await y.c.request('pause');
+ const checkpoint=structuredClone(y.saved());
+ t.mock.timers.tick(30000);await new Promise(r=>setImmediate(r));assert.ok(y.c.lastAction);
+ const restored=setup(screen(),{checkpointStore:{read:()=>checkpoint,write:()=>{}}});await restored.c.request('status');
+ t.mock.timers.tick(30000);await new Promise(r=>setImmediate(r));await restored.c.drain();
+ assert.ok(restored.c.lastAction);assert.equal(restored.c.snapshot().completionVerified,false);assert.deepEqual(restored.calls,[]);
+});
+
+test('resetting a verified mobile run retires its receipt but keeps an unresolved earlier guard',async()=>{
+ const x=await verificationFixture();await x.c.request('verifyPending',x.receipt());
+ const status=x.c.snapshot();assert.equal(status.completionVerified,true);
+ await x.c.request('resetCount',{expectedRunId:status.session.runId,expectedCount:1000,expectedResumeEpoch:status.resumeEpoch});
+ assert.equal(x.c.snapshot().completionVerified,false);assert.equal(x.c.session.count,0);assert.equal(x.saved().completionVerification,null);
+});
+
+test('running Bumble charges only one gesture on the unchanged card even with budget remaining',async()=>{
+ const x=setup(bumble(),{platform:'bumble'});await x.c.request('status');
+ Object.assign(x.c.session,{status:'running',count:7,endsAt:null,runId:'one-bumble-attempt',config:{...x.c.config.swipe,maxSwipes:1000,sessionMinutes:null}});
+ x.c.reservedCount=7;let gestures=0,charged=0;
+ x.android.swipeProfile=async(d,b,valid,issued)=>{assert.equal(valid(),true);gestures++;issued()};
+ await assert.rejects(x.c.act('like',x.c.token(),()=>true,n=>charged+=n??1),/confirm.*transition/i);
+ assert.equal(gestures,1);assert.equal(charged,1);assert.equal(x.c.reservedCount,8);assert.ok(x.c.lastAction);
+ await assert.rejects(x.c.act('like',x.c.token()),/already attempted/);assert.equal(gestures,1);
+});
+test('a capped unresolved mobile run cannot Start a new budget or issue action 1001',async()=>{
+ const x=await verificationFixture(),guard=structuredClone(x.c.lastAction);
+ x.c.session.wait=()=>new Promise(()=>{});
+ await assert.rejects(x.c.request('start'),/verify|unconfirmed|pending/i);
+ assert.equal(x.c.session.count,1000);assert.equal(x.c.session.runId,'verification-run');assert.deepEqual(x.c.lastAction,guard);assert.deepEqual(x.calls,[]);
+});
+test('an unissued gap cannot become a verified thousand when the final action later succeeds',async()=>{
+ const x=await verificationFixture({count:999,status:'paused',issued:false});
+ x.c.verificationProgress={runId:'verification-run',count:998};
+ await x.c.request('verifyPending',x.receipt());assert.equal(x.c.snapshot().verifiedCount,998);
+ x.c.lastAction={kind:'like',identity:'previous-again',name:'Previous',runId:'verification-run',count:1000,sessionEndsAt:null,createdAt:Date.now(),issued:true};
+ x.c.session.count=1000;x.c.reservedCount=1000;x.c.session.status='complete';x.c.session.completionReason='limit';
+ await x.c.request('verifyPending',x.receipt());
+ assert.equal(x.c.snapshot().hasPendingAction,false);assert.equal(x.c.snapshot().completionVerified,false);
+ assert.equal(x.c.snapshot().verifiedCount,998);assert.equal(x.c.session.count,1000);assert.deepEqual(x.calls,[]);
+});
+test('a fresh mobile run advances durable verified progress only after each ordinary transition',async()=>{
+ let saved;const x=setup(bumble(),{platform:'bumble',wait:ms=>ms>=30000?new Promise(()=>{}):Promise.resolve(),checkpointStore:{read:()=>saved,write:v=>saved=structuredClone(v)}});let gestures=0;
+ x.android.swipeProfile=async(d,b,valid,issued)=>{assert.equal(valid(),true);assert.equal(saved.verificationProgress.count,gestures);gestures++;issued();x.set(bumble({name:'Next '+gestures,identity:'next-'+gestures,screenKey:'next-'+gestures}))};
+ await x.c.request('config',{scrollMin:0,scrollMax:0,swipe:{maxSwipes:2,sessionMinutes:null,likeRatio:1,scrollProfile:false,browsePhotos:false,randomizeTiming:false,delaySeconds:3,breaksEnabled:false,allowBackground:true}});
+ await x.c.request('start');for(let n=0;n<20&&x.c.session.status==='running';n++)await new Promise(r=>setImmediate(r));await x.c.drain();
+ assert.equal(gestures,2);assert.equal(x.c.session.count,2);assert.equal(x.c.snapshot().verifiedCount,2);assert.equal(x.c.snapshot().completionVerified,true);
+ assert.equal(saved.verificationProgress.runId,x.c.session.runId);assert.equal(saved.verificationProgress.count,2);assert.equal(saved.pendingAction,null);
+});
+test('the real Bumble worker verifies the thousandth issued action before reporting completion',async()=>{
+ const x=await verificationFixture({platform:'bumble',count:999,status:'running'});
+ x.c.lastAction=null;x.c.verificationProgress.count=999;x.set(bumble());Object.assign(x.c.config,{scrollMin:0,scrollMax:0});
+ Object.assign(x.c.config.swipe,{scrollProfile:false,browsePhotos:false,randomizeTiming:false,delaySeconds:3,breaksEnabled:false});
+ x.c.session.config={...x.c.config.swipe};x.c.session.controller=new AbortController();x.c.verificationArmed=true;
+ let gestures=0,nextReads=0;x.android.swipeProfile=async(d,b,valid,issued)=>{assert.equal(valid(),true);gestures++;issued();x.set(bumble({name:'Next',identity:'next',screenKey:'next'}))};
+ const hierarchy=x.android.hierarchy;x.android.hierarchy=async()=>{const raw=await hierarchy();if(raw.xml.identity==='next'){nextReads++;assert.ok(x.saved().pendingAction)}return raw};
+ await x.c.session.run(x.c.session.epoch);
+ assert.equal(gestures,1);assert.equal(nextReads,2);assert.equal(x.c.session.count,1000);assert.equal(x.c.session.status,'complete');
+ assert.equal(x.c.snapshot().completionVerified,true);assert.equal(x.saved().pendingAction,null);assert.equal(x.saved().completionVerification.count,1000);
+});
+test('terminal verification restoration retries without a browser but honors config ownership and storage failure',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const x=await verificationFixture({armed:true}),checkpoint=structuredClone(x.saved());
+ const restored=setup(screen({name:'Next',identity:'next'}),{checkpointStore:{read:()=>checkpoint,write:v=>{Object.assign(checkpoint,structuredClone(v))}}});
+ restored.android.deviceIdentity=async()=>({serial:'emulator-1',avd:'Test'});await restored.c.request('status');
+ t.mock.timers.tick(30000);await new Promise(r=>setImmediate(r));await restored.c.drain();
+ assert.equal(restored.c.snapshot().completionVerified,true);assert.equal(checkpoint.pendingAction,null);
+ const y=await verificationFixture({status:'paused',count:8}),gate=deferred();let reads=0;
+ y.android.hierarchy=async()=>{reads++;await gate.promise;return {xml:screen({name:'Next',identity:'next'}),foreground:'co.hinge.app'}};
+ const checking=y.c.request('verifyPending',y.receipt());await new Promise(r=>setImmediate(r));
+ const edit=y.c.request('config',{swipe:{delaySeconds:9}});gate.resolve();await assert.rejects(checking,/cancel|changed/);await edit;
+ assert.equal(reads,1);assert.ok(y.c.lastAction);assert.equal(y.c.session.count,8);assert.deepEqual(y.calls,[]);
+});
+test('verification receipts from a previous controller process cannot authorize a paused check',async()=>{
+ const x=await verificationFixture({status:'paused',count:5});x.c.resumeRevision=0;const old=x.receipt(),saved=structuredClone(x.saved());
+ const y=setup(screen({name:'Next',identity:'next'}),{checkpointStore:{read:()=>saved,write:()=>{}}});await y.c.request('status');
+ y.android.hierarchy=async()=>assert.fail('Old process receipt cannot read');
+ await assert.rejects(y.c.request('verifyPending',old),/changed|receipt/);assert.ok(y.c.lastAction);
+});
+test('paused verification adopts only its existing durable reservation before observing',async()=>{
+ const x=await verificationFixture({count:1000,status:'paused'});x.c.session.count=999;
+ const before=x.c.snapshot();assert.equal(before.session.count,1000);assert.equal(x.saved().session.count,1000);
+ const result=await x.c.request('verifyPending',x.receipt());
+ assert.equal(result.session.status,'paused');assert.equal(result.session.count,1000);assert.equal(result.verifiedCount,1000);
+ assert.equal(x.saved().session.count,1000);assert.deepEqual(x.calls,[]);
+});
+test('a manual mobile action cannot bypass a finished profile budget',async()=>{
+ const x=await verificationFixture();x.c.lastAction=null;
+ x.android.hierarchy=async()=>assert.fail('Capped manual action cannot read or vote');
+ await assert.rejects(x.c.request('act',{kind:'like'}),/limit|budget/i);assert.equal(x.c.session.count,1000);assert.deepEqual(x.calls,[]);
+});
+test('manual actions cannot replace a paused run guard with a different visible profile',async()=>{
+ const x=await verificationFixture({status:'paused',count:8}),guard=structuredClone(x.c.lastAction);let reads=0;
+ x.android.hierarchy=async()=>{reads++;assert.fail('Verify the pending action before manual review or voting')};
+ await assert.rejects(x.c.request('act',{kind:'like'}),/pending|verify|unconfirmed/i);
+ assert.equal(reads,0);assert.deepEqual(x.c.lastAction,guard);assert.deepEqual(x.saved().pendingAction,guard);assert.equal(x.c.session.count,8);assert.deepEqual(x.calls,[]);
+});
+test('the first durable fresh-run UUID already owns its zero-count verification ledger',async()=>{
+ for(const fail of [false,true]){
+  let saved;const writes=[];
+  const x=setup(screen(),{checkpointStore:{read:()=>saved,write:value=>{
+   if(value.session.runId&&value.session.status==='running'){writes.push(structuredClone(value));if(fail)throw Error('First run write failed')}
+   saved=structuredClone(value);
+  }}});x.c.session.wait=()=>new Promise(()=>{});
+  if(fail)await assert.rejects(x.c.request('start'),/First run write failed/);else await x.c.request('start');
+  assert.ok(writes.length);assert.deepEqual(writes[0].verificationProgress,{runId:writes[0].session.runId,count:0});
+  assert.equal(writes[0].pendingAction,null);assert.equal(writes[0].session.count,0);assert.deepEqual(x.calls.filter(v=>v==='tap'),[]);
+  await x.c.request('stop');
+ }
+});
+test('terminal lifecycle restore selects no phone and activation requires the exact saved binding',async()=>{
+ const x=await verificationFixture({armed:true}),candidate=await x.c.restoreVerification();
+ assert.deepEqual(candidate.binding,{serial:'emulator-1',avd:'Test'});assert.deepEqual(x.calls,[]);
+ x.android.deviceIdentity=async()=>({serial:'emulator-1',avd:'Other'});
+ await assert.rejects(x.c.activateVerification(candidate),/binding|device/i);assert.ok(x.c.lastAction);
+ x.android.deviceIdentity=async()=>({serial:'emulator-1',avd:'Test'});await x.c.activateVerification(candidate);
+ x.c.shutdown();assert.equal(x.saved().verificationArmed,true);assert.equal(x.saved().session.count,1000);assert.ok(x.saved().pendingAction);
+ assert.equal(x.c.verificationTimer,null);
+ const y=await verificationFixture({armed:true,status:'paused',count:10});assert.equal(await y.c.restoreVerification(),null);
+ y.c.shutdown();assert.equal(y.saved().verificationArmed,false);assert.equal(y.saved().session.status,'paused');
+});
+test('the real capped worker retains an unchanged final card then verifies it autonomously later',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const x=await verificationFixture({platform:'bumble',count:999,status:'running',armed:true});
+ x.c.lastAction=null;x.c.verificationProgress.count=999;x.set(bumble());Object.assign(x.c.config,{scrollMin:0,scrollMax:0});
+ Object.assign(x.c.config.swipe,{scrollProfile:false,browsePhotos:false,breaksEnabled:false});x.c.session.config={...x.c.config.swipe};x.c.session.controller=new AbortController();
+ let gestures=0;x.android.swipeProfile=async(d,b,valid,issued)=>{assert.equal(valid(),true);gestures++;issued()};
+ await x.c.session.run(x.c.session.epoch);
+ assert.equal(x.c.session.count,1000);assert.equal(x.c.snapshot().completionVerified,false);assert.ok(x.c.lastAction);
+ x.set(bumble({name:'Next',identity:'next'}));t.mock.timers.tick(30000);await new Promise(r=>setImmediate(r));await x.c.drain();
+ assert.equal(x.c.snapshot().completionVerified,true);assert.equal(x.c.snapshot().verifiedCount,1000);assert.equal(gestures,1);assert.equal(x.c.session.count,1000);
+});
+for(const platform of ['hinge','bumble'])for(const dispatched of [false,true])test(platform+' required final confirmation must be dispatched before verified progress ('+dispatched+')',async()=>{
+ const x=await verificationFixture({platform,status:'running',count:999});x.c.lastAction=null;x.c.verificationProgress.count=999;
+ const original=platform==='bumble'?bumble():screen(),form=screen({kind:'like',controls:{sendLike:control('Send like')}});
+ const confirmation=screen({kind:platform==='bumble'?'swipeConfirm':'likeOffer',swipeDirection:'right',controls:platform==='bumble'?{confirm:control('Confirm')}:{sendLike:control('Send Like anyway')},screenKey:'required-confirmation'});
+ const next=screen({name:'Next',identity:'next'});let starts=0,confirms=0,requiredPersisted=false;
+ x.set(platform==='bumble'?original:form);
+ x.android.swipeProfile=async(d,b,valid,issued)=>{starts++;issued();x.set(confirmation)};
+ x.android.tapControl=async(b,valid,issued)=>{
+  assert.equal(valid(),true);
+  if(platform==='hinge'&&!starts){starts++;issued?.();x.set(confirmation);return}
+  requiredPersisted=x.saved().pendingAction.confirmation?.issued===false;
+  if(!dispatched)throw Error('Required confirmation failed before dispatch');
+  confirms++;issued?.();x.set(next);
+ };
+ const commit=()=>{x.c.session.count=x.c.reservedCount;x.c.session.finish('limit')};
+ const job=platform==='bumble'?x.c.swipeBumble('like',original,x.c.token(),()=>true,commit):x.c.submitLike(form,original,x.c.token(),()=>true,commit);
+ if(dispatched)await job;else{
+  await assert.rejects(job,/Required confirmation failed before dispatch/);
+  const checkpoint=structuredClone(x.saved()),restored=setup(next,{platform,checkpointStore:{read:()=>checkpoint,write:v=>Object.assign(checkpoint,structuredClone(v))}});
+  restored.android.deviceIdentity=async()=>({serial:'emulator-1',avd:'Test'});await restored.c.request('status');
+  const s=restored.c.snapshot();await restored.c.request('verifyPending',{expectedRunId:s.session.runId,expectedCount:s.session.count,expectedResumeEpoch:s.resumeEpoch,pendingActionToken:s.pendingActionToken});
+  assert.equal(restored.c.snapshot().verifiedCount,999);assert.equal(restored.c.snapshot().completionVerified,false);assert.equal(restored.c.session.count,1000);
+ }
+ assert.equal(starts,1);assert.equal(confirms,dispatched?1:0);assert.equal(x.c.snapshot().completionVerified,dispatched);assert.equal(requiredPersisted,true);
+});
+for(const kind of ['conversation','like','same-identity'])test('a fresh verified Hinge run cannot credit an unrelated '+kind+' as its next profile',async()=>{
+ const x=await verificationFixture({count:999,status:'running'});x.c.lastAction=null;x.c.verificationProgress.count=999;
+ const form=screen({kind:'like',controls:{sendLike:control('Send like')}});x.set(form);
+ x.android.tapControl=async(b,valid,issued)=>{assert.equal(valid(),true);issued?.();x.set(screen({kind:kind==='same-identity'?'profile':kind,name:'Other',identity:kind==='same-identity'?screen().identity:'unrelated',screenKey:'other'}))};
+ await assert.rejects(x.c.submitLike(form,screen(),x.c.token(),()=>true,()=>{x.c.session.count=x.c.reservedCount;x.c.session.finish('limit')}),/confirm.*transition/);
+ assert.ok(x.c.lastAction);assert.equal(x.c.snapshot().verifiedCount,999);assert.equal(x.c.snapshot().completionVerified,false);assert.equal(x.c.session.count,1000);
+});
+test('Bumble requires two new matching observations after its required confirmation',async()=>{
+ const x=await verificationFixture({platform:'bumble',status:'running',count:999});x.c.lastAction=null;x.c.verificationProgress.count=999;
+ const original=bumble(),next=bumble({name:'Next',identity:'next'}),confirmation=bumble({kind:'swipeConfirm',swipeDirection:'right',screenKey:'confirmation',controls:{confirm:control('Confirm')}});
+ let reads=0,confirmed=0;x.android.hierarchy=async()=>({xml:++reads===1?original:reads===2?next:reads===3||reads===4?confirmation:reads===5?next:bumble({kind:'blocked',identity:null,reason:'Unknown overlay'}),foreground:'com.bumble.app'});
+ x.android.swipeProfile=async(d,b,valid,issued)=>{assert.equal(valid(),true);issued()};
+ x.android.tapControl=async(b,valid,issued)=>{assert.equal(valid(),true);confirmed++;issued()};
+ await assert.rejects(x.c.swipeBumble('like',original,x.c.token(),()=>true,()=>{}),/transition|attention/);
+ assert.equal(confirmed,1);assert.ok(x.c.lastAction);assert.equal(x.c.snapshot().verifiedCount,999);
+});
+test('main-style invalidation during cold terminal restore preserves the canceled intent',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const source=await verificationFixture({armed:true}),saved=structuredClone(source.saved()),gate=deferred();
+ const x=setup(screen(),{service:{request:async()=>{await gate.promise;return {}}},checkpointStore:{read:()=>saved,write:v=>Object.assign(saved,structuredClone(v))}});
+ const restoring=x.c.restoreVerification();await new Promise(r=>setImmediate(r));x.c.invalidate('Device selection changed.');gate.resolve();
+ assert.equal(await restoring,null);assert.equal(saved.verificationArmed,false);assert.equal(saved.session.count,1000);assert.ok(saved.pendingAction);
+ t.mock.timers.tick(30000);await new Promise(r=>setImmediate(r));assert.deepEqual(x.calls,[]);assert.ok(x.c.lastAction);
+});
+for(const platform of ['hinge','bumble'])for(const stage of ['first','second','refresh'])test(platform+' read-only restored verification records an untouched required confirmation at '+stage,async()=>{
+ const x=await verificationFixture({platform});
+ const confirmation=screen({kind:platform==='hinge'?'likeOffer':'swipeConfirm',swipeDirection:'right',screenKey:'untouched-required',controls:platform==='hinge'?{sendLike:control('Send Like anyway')}:{confirm:control('Confirm')}}),next=screen({name:'Next',identity:'next'});
+ let reads=0,refreshed=false,followup=false;
+ x.android.hierarchy=async()=>({xml:followup?next:stage==='first'?confirmation:stage==='second'?(++reads===1?next:confirmation):refreshed?confirmation:screen({name:'Previous',identity:'previous-profile'}),foreground:'co.hinge.app'});
+ x.android.refreshFeed=async()=>{refreshed=true};
+ await x.c.request('verifyPending',x.receipt());
+ assert.equal(x.saved().pendingAction.confirmation?.issued,false);followup=true;await x.c.request('verifyPending',x.receipt());
+ assert.equal(x.c.snapshot().verifiedCount,999);assert.equal(x.c.snapshot().completionVerified,false);assert.equal(x.c.session.count,1000);assert.deepEqual(x.calls,[]);
+});
 function savedMobileRun(allowBackground=true){
  const saved=setup().c.checkpoint();
  Object.assign(saved.session,{status:'paused',phase:'paused',runId:'saved-run',count:12,endsAt:Date.now()+3600000});
@@ -946,7 +1225,7 @@ for(const failure of ['deadline','device error','checkpoint error at deadline'])
  await x.c.request('start');await new Promise(resolve=>setImmediate(resolve));await x.c.drain();
  const status=await x.c.request('status');
  assert.equal(dispatches,0);assert.equal(x.calls.filter(v=>v?.kind==='like').length,0);
- assert.equal(x.c.session.count,0);assert.equal(saved.session.count,1);assert.ok(saved.pendingAction);
+ assert.equal(status.verifiedCount,0);assert.equal(saved.session.count,1);assert.ok(saved.pendingAction);
  const expectedStatus=failure==='device error'?'error':'complete';
  assert.equal(status.session.status,expectedStatus);
  for(const terminal of [status,...x.changes.filter(s=>s.session.status===expectedStatus)]){
@@ -977,6 +1256,7 @@ test('Bumble reports only the pending flag after restoring the final reserved sl
  const started=await original.c.request('start');
  original.c.session.count=999;
  const receipt={identity:'private-pending-id',name:'Private pending name',profileDiscriminator:'private-pending-discriminator'};
+ const privateValues=Object.values(receipt);
  original.c.reserveAction(receipt);
  const restored=setup(bumble(),{platform:'bumble',checkpointStore:store});
  const status=await restored.c.request('status'),context=await restored.c.request('context');
@@ -986,7 +1266,7 @@ test('Bumble reports only the pending flag after restoring the final reserved sl
   assert.equal(value.session.status,'complete');assert.equal(value.session.completionReason,'limit');
   assert.equal(value.session.nextActionAt,null);assert.equal(value.hasPendingAction,true);
   assert.equal(Object.hasOwn(value,'pendingAction'),false);
-  for(const privateValue of Object.values(receipt))assert.ok(!JSON.stringify(value).includes(privateValue));
+  for(const privateValue of privateValues)assert.ok(!JSON.stringify(value).includes(privateValue));
  }
  assert.deepEqual(store.read().pendingAction,receipt);
 });
@@ -1155,7 +1435,7 @@ test('automatic Bumble footer review with zero optional scrolls reuses the start
  const hierarchy=x.android.hierarchy;
  x.android.hierarchy=async()=>{const result=await hierarchy();events.push(result.xml.screenKey);return result};
  await x.c.sessionStep(x.c.config.swipe,()=>true,()=>events.push('commit'),async()=>true,x.c.token());
- assert.deepEqual(events,['main','main','scroll','footer','footer','tap','next','commit']);
+ assert.deepEqual(events,['main','main','scroll','footer','footer','tap','next','next','commit']);
  assert.equal(x.c.lastAction,null);
 });
 
@@ -2555,7 +2835,7 @@ test('a repeated or mismatched guarded start cannot write checkpoints for a diff
 test('a changed paused mobile config invalidates the old resume observation, including legacy timed checkpoints',async()=>{
  const base=setup();base.c.session.wait=()=>new Promise(()=>{});
  await base.c.request('start');await base.c.request('pause');
- const cp=base.c.checkpoint();delete cp.session.runId;
+ const cp=base.c.checkpoint();delete cp.session.runId;delete cp.verificationProgress;
  const x=setup(screen(),{checkpointStore:{read:()=>cp,write:()=>{}}});x.c.session.wait=()=>new Promise(()=>{});
  const before=await x.c.request('status'),sid=before.session.runId;
  const after=await x.c.request('config',{swipe:{randomizeTiming:false,delaySeconds:21}});
@@ -3624,7 +3904,7 @@ test('native-like transaction cannot submit an orphaned form when eligibility ha
   if(mode==='cap')x.c.session.config.maxSwipes=96;if(mode==='time')x.c.session.endsAt=Date.now()-1;
   if(mode==='draft')x.c.draft={text:'unsent'};if(mode==='pending')x.c.lastAction={identity:'unrelated',name:'Other'};
   if(mode==='storage')x.c.storageError='Unavailable';
-  await assert.rejects(x.c.act('like',x.c.token()),/source|review|fresh|transaction/i);
+  await assert.rejects(x.c.act('like',x.c.token()),['cap','time'].includes(mode)?/limit|budget/i:/source|review|fresh|transaction/i);
   assert.deepEqual(x.taps,[],mode);
  }
 });

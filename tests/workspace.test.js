@@ -223,3 +223,30 @@ test('a terminal Tinder session must be archived explicitly before a separate se
  assert.equal(x.pageActions.includes('start'),false);assert.equal(q('[data-action="start"]').disabled,false);
  assert.match(q('#session-controls-help').textContent,/archived.*1000/i);
 });
+test('a reached Tinder cap with pending verification cannot appear finished or start another run',async t=>{
+ const x=await setup(t,{web:true});x.app.navigate('swiping');await tick();
+ x.updatePage({connected:true,session:{status:'complete',phase:'complete',count:1000,limit:1000,completionReason:'limit'},
+  hasPendingAction:true,pendingAgeMs:600000,verificationStatus:'stalled',completionVerified:false,verifiedCount:999,reason:'Waiting for the previous profile to change.'});
+ assert.match(x.root.querySelector('#session-badge').textContent,/unconfirmed|verification/i);
+ assert.doesNotMatch(x.root.querySelector('#session-message').textContent,/all done/i);
+ assert.equal(x.root.querySelector('[data-action="start"]').disabled,true);
+ x.updatePage({connected:true,session:{status:'complete',phase:'complete',count:1000,limit:1000,completionReason:'limit'},
+  hasPendingAction:false,verificationStatus:'verified',completionVerified:true,verifiedCount:1000});
+ assert.match(x.root.querySelector('#session-message').textContent,/verified/i);
+});
+test('Tinder pending status preserves explicit Pause and Stop and timed completion stays truthful',async t=>{
+ const x=await setup(t,{web:true});x.app.navigate('swiping');await tick();
+ for(const [status,controlIntent,label] of [['paused','paused','Paused'],['idle','stopped','Idle'],['complete','paused','Paused']]){
+  x.updatePage({connected:true,controlIntent,session:{status,count:1,limit:1000},hasPendingAction:true,
+   pendingAgeMs:1000,verificationStatus:'pending',completionVerified:false,verifiedCount:0});
+  assert.match(x.root.querySelector('#session-badge').textContent,new RegExp(label));
+  assert.match(x.root.querySelector('#session-badge').textContent,/Awaiting verification/);
+ }
+ for(const count of [0,3]){
+  x.updatePage({connected:true,session:{status:'complete',phase:'complete',count,limit:null,completionReason:'time'},
+   hasPendingAction:false,completionVerified:false,verifiedCount:count});
+  assert.match(x.root.querySelector('#session-badge').textContent,/Time limit reached/);
+  assert.match(x.root.querySelector('#session-message').textContent,/time is up/i);
+  assert.doesNotMatch(x.root.querySelector('#session-message').textContent,/not every|incomplete/i);
+ }
+});

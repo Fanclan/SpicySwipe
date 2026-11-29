@@ -7,8 +7,8 @@ async function setup(androidConfig,checkpoints={},permissions={},web){
  class Contents extends EventEmitter{constructor(){super();this.mainFrame={url:''};this.messages=[];this.session={setPermissionRequestHandler:fn=>this.permissionRequest=fn,setPermissionCheckHandler:fn=>this.permissionCheck=fn};}getURL(){return this.mainFrame.url}isDestroyed(){return false}setWindowOpenHandler(fn){this.open=fn}send(channel,data){this.messages.push({channel,data});if(channel==='tinder:command')queueMicrotask(()=>events['tinder:result']({sender:this,senderFrame:this.mainFrame},{id:data.id,result:web?.renderer?.(data)||{connected:true,session:{status:'paused'}}}));}async loadURL(url){this.mainFrame.url=url}close(){}reload(){this.reloadCount=(this.reloadCount||0)+1}}
  class Window extends EventEmitter{constructor(options){super();this.options=options;this.webContents=new Contents();this.contentView={addChildView:()=>{}};windows.push(this);}async loadFile(file){this.webContents.mainFrame.url=require('node:url').pathToFileURL(file).href;}getContentSize(){return [1200,800]}isDestroyed(){return Boolean(this.destroyed)}show(){} focus(){} close(){this.destroyed=true;this.emit('closed');} }
  class View{constructor(){this.webContents=new Contents();views.push(this)}setVisible(v){this.visible=v}setBounds(b){this.bounds=b}}
- class Service{async request(){return web?.settings||settings}async transaction(update){return web.settings=await update(web.settings)}}
- class Android{constructor(options){androidOptions.push(options);this.serial=null;this.inputEpoch=0}cancelInput(){this.inputEpoch++}async type(text){commands.push(text);if(commandGate)await commandGate;return {ok:true}}async select(serial){this.serial=serial;return {serial}}async inspect(){if(!this.serial)throw Error('Select a device');return {serial:this.serial}}async screenshot(){return 'frame'}async isAppInstalled(platform){return platform==='hinge'}async key(key){commands.push(key);return {key}}async status(){return {devices:[]}}dispose(){}}
+ class Service{async request(){if(web?.loadGate)await web.loadGate;return web?.settings||settings}async transaction(update){return web.settings=await update(web.settings)}}
+ class Android{constructor(options){androidOptions.push(options);this.serial=null;this.inputEpoch=0}cancelInput(){this.inputEpoch++}async type(text){commands.push(text);if(commandGate)await commandGate;return {ok:true}}async select(serial){this.serial=serial;return {serial}}async deviceIdentity(){return {serial:this.serial,...(web?.deviceAvd?{avd:web.deviceAvd}:{})}}async inspect(){if(!this.serial)throw Error('Select a device');return {serial:this.serial}}async screenshot(){return 'frame'}async isAppInstalled(platform){return platform==='hinge'}async key(key){commands.push(key);return {key}}async status(){return {devices:[]}}dispose(){}}
  const app=new EventEmitter();Object.assign(app,{requestSingleInstanceLock:()=>true,whenReady:()=>Promise.resolve(),getPath:()=>web?.folder||'/tmp/spicy-test',getVersion:()=> '3.0.0',quit:()=>{}});
  const electron={app,BrowserWindow:Window,WebContentsView:View,ipcMain:{handle:(name,fn)=>handlers[name]=fn,on:(name,fn)=>events[name]=fn},safeStorage:{},shell:{openExternal:async url=>opened.push(url)},dialog:{showMessageBox:async()=>{promptCount++;return {response:promptAnswer}},showErrorBox:()=>{}},Menu:{buildFromTemplate:x=>x,setApplicationMenu:value=>menu=value,getApplicationMenu:()=>({getMenuItemById:id=>(menu||[]).flatMap(x=>x.submenu||[]).find(x=>x.id===id)})}};
  const filename=path.resolve('desktop/main.cjs');const context={require:name=>name==='node:fs/promises'?{readFile:async file=>{const name=path.basename(file);if(name==='android.json'&&androidConfig)return JSON.stringify(androidConfig);if(permissionFiles.has(name))return permissionFiles.get(name);throw Error('No saved setup')},writeFile:async(file,text)=>{if(path.basename(file)==='android.json')savedAndroid.push(JSON.parse(text));else permissionFiles.set(path.basename(file),text)},rename:async(from,to)=>{permissionFiles.set(path.basename(to),permissionFiles.get(path.basename(from)));permissionFiles.delete(path.basename(from))},unlink:async file=>permissionFiles.delete(path.basename(file))}:name==='electron'?electron:name==='../web/server.cjs'&&web?{credentialStore:()=>({}),start:async options=>{webRequest=options.request;const server=await web.startServer?.(options);return {emit:event=>{web.events.push(event);server?.emit(event)}}}}:name==='./service.cjs'?Service:name==='./android.cjs'?Android:name==='./managed-phone.cjs'?require('../desktop/managed-phone.cjs'):name==='./policy.cjs'?P:name==='./location-permission.cjs'?require('../desktop/location-permission.cjs'):name==='./mobile-checkpoint.cjs'?class {constructor(file){this.key=path.basename(file,'.json')}read(){return checkpoints[this.key]??null}write(value){checkpoints[this.key]=structuredClone(value)}}:name==='./mobile-controller.cjs'?require('../desktop/mobile-controller.cjs'):require('node:module').createRequire(filename)(name),__dirname:path.dirname(filename),process:web?{platform:process.platform,env:{SPICYSWIPE_WEB:'1',SPICYSWIPE_TINDER_HELD_SESSION:web.seed}}:process,setTimeout,clearTimeout,console};
@@ -236,4 +236,100 @@ test('web page continuation rechecks owner settings and sends only a guarded rem
  const archived=await archive();
  assert.equal(archived.tinderHandoffArchived.count,10);
  assert.equal(wc.messages.some(m=>m.data?.action==='archiveHeld'),false);
+});
+
+function durableWebFixture(t){
+ const folder=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'tinder-ipc-'));
+ t.after(()=>fs.rmSync(folder,{recursive:true,force:true}));
+ if(process.platform==='win32')require('./fixtures/web-receipt-directory.cjs')(t,path.join(folder,'sessions'));
+ return {folder,events:[],settings:require('../shared/core').publicSettings(require('../shared/core').migrate({sidebarConsentGiven:true}))};
+}
+function durableRun(){
+ const config=require('../shared/core').swipeSettings({maxSwipes:1000,sessionMinutes:null,likeRatio:1,allowBackground:true});
+ return {session:{status:'running',phase:'waiting',count:0,limit:1000,runId:'a'.repeat(32),endsAt:null,
+  nextActionAt:null,error:'',completionReason:'',config,nextBreakAt:50,breakUntil:null},
+  lastCard:null,pendingAction:null,nextFeedRefreshAt:0,intent:'running',verifiedThroughCount:0};
+}
+test('private Tinder checkpoint IPC rejects public callers, subframes, stale documents and duplicate attaches',async t=>{
+ const web=durableWebFixture(t),x=await setup(undefined,{}, {},web);await x.webCall('openTinder');
+ const wc=x.views[0].webContents,event={sender:wc,senderFrame:wc.mainFrame},call=x.handlers['tinder:checkpoint'];
+ assert.equal(typeof call,'function');
+ await assert.rejects(call(x.event,'attach'),/Untrusted/);
+ await assert.rejects(call({...event,senderFrame:{url:wc.mainFrame.url}},'attach'),/Untrusted/);
+ await assert.rejects(x.webCall('page',{action:'checkpoint',data:{}}),/Unknown/);
+ const ticket=await call(event,'attach');assert.equal(ticket.revision,0);assert.equal(ticket.documentId.length,36);
+ await assert.rejects(call(event,'attach'),/owner|attached|changed/i);
+ const request={documentId:ticket.documentId,revision:0,kind:'start',checkpoint:durableRun()};
+ const saved=await call(event,'write',request);assert.equal(saved.revision,1);
+ await assert.rejects(call(event,'write',request),/revision|changed/i);
+ wc.emit('did-start-navigation',{isMainFrame:true,url:'https://tinder.com/app/recs',isSameDocument:false});
+ await assert.rejects(call(event,'write',{...request,revision:1}),/document|ownership/i);
+ const next=await call(event,'attach');assert.notEqual(next.documentId,ticket.documentId);assert.equal(next.checkpoint.session.runId,'a'.repeat(32));
+});
+test('host Pause durably revokes a Tinder writer before dispatch and saved runs open without a browser tab',async t=>{
+ const web=durableWebFixture(t),x=await setup(undefined,{}, {},web);await x.webCall('openTinder');
+ const wc=x.views[0].webContents,event={sender:wc,senderFrame:wc.mainFrame},call=x.handlers['tinder:checkpoint'];
+ assert.equal(typeof call,'function');const owner=await call(event,'attach');
+ await call(event,'write',{documentId:owner.documentId,revision:0,kind:'start',checkpoint:durableRun()});
+ let controlled=false;web.renderer=command=>{
+  if(command.action==='applyCheckpointControl'){
+   const saved=JSON.parse(fs.readFileSync(path.join(web.folder,'sessions','tinder.json'))).checkpoint;
+   assert.equal(saved.intent,'paused');assert.equal(command.data.checkpoint.session.runId,'a'.repeat(32));
+   controlled=true;
+  }
+  return {connected:true,session:{status:'paused'}};
+ };
+ await x.webCall('page',{action:'pause'});assert.equal(controlled,true);
+ await assert.rejects(call(event,'write',{documentId:owner.documentId,revision:1,kind:'state',checkpoint:durableRun()}),/revision|changed/i);
+ const next=await setup(undefined,{}, {},web);assert.equal(next.views.length,1);
+ const nextWC=next.views[0].webContents;
+ const restored=await next.handlers['tinder:checkpoint']({sender:nextWC,senderFrame:nextWC.mainFrame},'attach');
+ assert.equal(restored.checkpoint.intent,'paused');assert.equal(restored.checkpoint.session.runId,'a'.repeat(32));
+});
+
+test('web startup reconnects only an armed final verification and shutdown preserves its intent',async t=>{
+ const web=durableWebFixture(t);web.deviceAvd='fixture-avd';
+ const config=require('../desktop/mobile-config.cjs').normalize({swipe:{maxSwipes:1000,sessionMinutes:null,allowBackground:true}});
+ const s={status:'complete',phase:'complete',count:1000,limit:1000,runId:'final-fixture-run',endsAt:null,
+  nextActionAt:null,error:'',completionReason:'limit',config:config.swipe,nextBreakAt:50,breakUntil:null};
+ const checkpoints={hinge:{version:1,platform:'hinge',config,binding:{serial:'fixture-phone',avd:'fixture-avd'},
+  session:s,pendingAction:{kind:'like',identity:'fixture-previous',name:'Fixture',runId:s.runId,sessionEndsAt:null,count:1000,createdAt:Date.now(),issued:true},
+  verificationArmed:true,verificationProgress:{runId:s.runId,count:999},recoveryAttempts:0}};
+ const scheduled=[],original=setTimeout;t.mock.method(global,'setTimeout',(fn,ms,...args)=>{if(ms===30000)scheduled.push(fn);return original(fn,ms,...args)});
+ const x=await setup({platforms:{hinge:{preferredSerial:'fixture-phone',preferredAvd:'fixture-avd'}}},checkpoints,{},web);
+ assert.equal((await x.webCall('android:inspect',{platform:'hinge'})).serial,'fixture-phone');
+ assert.ok(scheduled.length>0);assert.equal(checkpoints.hinge.session.count,1000);assert.equal(checkpoints.hinge.verificationArmed,true);
+ x.app.emit('before-quit');x.windows[0].emit('closed');
+ assert.equal(checkpoints.hinge.verificationArmed,true);assert.ok(checkpoints.hinge.pendingAction);
+ assert.equal(checkpoints.hinge.session.runId,s.runId);assert.equal(x.commands.length,0);
+ const paused=structuredClone(checkpoints);paused.hinge.session={...paused.hinge.session,status:'paused',phase:'paused',count:10,completionReason:''};
+ paused.hinge.pendingAction.count=10;paused.hinge.verificationProgress.count=9;
+ const y=await setup({platforms:{hinge:{preferredSerial:'fixture-phone',preferredAvd:'fixture-avd'}}},paused,{},durableWebFixture(t));
+ await assert.rejects(y.webCall('android:inspect',{platform:'hinge'}),/Select/);y.app.emit('before-quit');
+ const interrupted=structuredClone(checkpoints),manualWeb=durableWebFixture(t);manualWeb.deviceAvd='fixture-avd';
+ const manual=await setup({platforms:{hinge:{preferredSerial:'fixture-phone',preferredAvd:'fixture-avd'}}},interrupted,{},manualWeb);
+ await manual.webCall('android:key',{platform:'hinge',key:'Escape'});
+ assert.equal(interrupted.hinge.verificationArmed,false);manual.app.emit('before-quit');
+ const foreground=structuredClone(checkpoints);foreground.hinge.config.swipe.allowBackground=false;foreground.hinge.session.config.allowBackground=false;
+ const hiddenWeb=durableWebFixture(t);hiddenWeb.deviceAvd='fixture-avd';
+ const hidden=await setup({platforms:{hinge:{preferredSerial:'fixture-phone',preferredAvd:'fixture-avd'}}},foreground,{},hiddenWeb);
+ await assert.rejects(hidden.webCall('android:inspect',{platform:'hinge'}),/Select/);
+ assert.equal(foreground.hinge.verificationArmed,false);hidden.app.emit('before-quit');
+
+});
+
+test('an explicit device selection during terminal checkpoint load wins over startup reconnection',async t=>{
+ const web=durableWebFixture(t);web.deviceAvd='fixture-avd';let release;
+ web.loadGate=new Promise(resolve=>release=resolve);
+ const config=require('../desktop/mobile-config.cjs').normalize({swipe:{maxSwipes:1000,sessionMinutes:null,allowBackground:true}});
+ const checkpoints={hinge:{version:1,platform:'hinge',config,binding:{serial:'saved-phone',avd:'fixture-avd'},
+  session:{status:'complete',phase:'complete',count:1000,limit:1000,runId:'fixture-run',endsAt:null,nextActionAt:null,error:'',completionReason:'limit',config:config.swipe,nextBreakAt:50,breakUntil:null},
+  pendingAction:{kind:'like',identity:'fixture-previous',name:'Fixture',runId:'fixture-run',sessionEndsAt:null,count:1000,createdAt:Date.now(),issued:true},
+  verificationArmed:true,verificationProgress:{runId:'fixture-run',count:999},recoveryAttempts:0}};
+ const x=await setup({platforms:{hinge:{preferredSerial:'saved-phone',preferredAvd:'fixture-avd'}}},checkpoints,{},web);
+ await x.webCall('android:select',{platform:'hinge',serial:'chosen-phone'});release();
+ for(let i=0;i<8;i++)await new Promise(resolve=>setImmediate(resolve));
+ assert.equal((await x.webCall('android:inspect',{platform:'hinge'})).serial,'chosen-phone');
+ assert.equal(checkpoints.hinge.verificationArmed,false);assert.equal(checkpoints.hinge.session.count,1000);
+ assert.ok(checkpoints.hinge.pendingAction);x.app.emit('before-quit');
 });

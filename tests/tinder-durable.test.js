@@ -1,0 +1,196 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {JSDOM}=require('jsdom');
+const fs=require('node:fs');
+const os=require('node:os');
+const path=require('node:path');
+const {randomUUID}=require('node:crypto');
+const C=require('../shared/core');
+const Store=require('../desktop/tinder-checkpoint.cjs');
+const emulateWebDirectoryDescriptor=require('./fixtures/web-receipt-directory.cjs');
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+const plain=value=>JSON.parse(JSON.stringify(value));
+const html='<article data-testid="recs-card" data-user-id="fixture-a"><h2>Fixture</h2></article><button data-testid="gamepad-like">Like</button>';
+function directory(t){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'tinder-renderer-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));if(process.platform==='win32')emulateWebDirectoryDescriptor(t,dir);return path.join(dir,'checkpoint.json')}
+async function setup(t,file,options={}){
+ const store=options.store||new Store(file),id=randomUUID();store.detach();let revision;
+ const dom=new JSDOM(options.html||html,{url:'https://tinder.com/app/recs',runScripts:'outside-only',pretendToBeVisual:true});
+ t.after(()=>dom.window.close());dom.window.HTMLElement.prototype.getClientRects=()=>[{width:10,height:10}];
+ const settings=C.publicSettings(C.migrate({sidebarConsentGiven:true,swipeConfig:{maxSwipes:2,sessionMinutes:null,
+  likeRatio:1,allowBackground:true,delaySeconds:3,browsePhotos:false,breaksEnabled:false,...options.config},
+  messagingConfig:{autoSend:false,autoMessageOnMatch:false}}));
+ settings.desktopDurableCheckpoint=true;
+ const waits=[];let runtime,clicks=0,now=Date.now();dom.window.Date.now=()=>now;
+ const bridge={load:async()=>{const ticket=store.attach(id);revision=ticket.revision;return plain(ticket.checkpoint)},
+  write:async(kind,cp)=>{
+   const previous=revision;
+   if(options.beforeWrite)await options.beforeWrite(kind,plain(cp));
+   const ticket=store.write(id,previous,kind,plain(cp));
+   if(options.afterWrite)await options.afterWrite(kind,plain(cp));
+   if(revision!==previous)throw Error('Tinder control superseded the acknowledgment.');
+   revision=ticket.revision;return ticket;
+  },adopt:ticket=>{revision=ticket.revision}};
+ dom.window.SSClient={rpc:async()=>settings,subscribe:()=>{},checkpoint:bridge};
+ for(const f of ['shared/core.js','shared/session.js'])dom.window.eval(fs.readFileSync(f,'utf8'));
+ const Original=dom.window.SSSession;
+ dom.window.SSSession=class extends Original{constructor(args){super({...args,wait:()=>new Promise(resolve=>waits.push(resolve))});runtime=this}};
+ dom.window.eval(fs.readFileSync('content/tinder.js','utf8'));
+ const api=dom.window.SSTinder;
+ dom.window.document.querySelector('button').onclick=()=>{clicks++;options.onClick?.(store,runtime)};
+ await api.init();
+ return {store,dom,api,waits,runtime,advance:ms=>now+=ms,clicks:()=>clicks,control:action=>{
+  const ticket=store.control(action);bridge.adopt(ticket);api.applyCheckpointControl(plain(ticket.checkpoint));return ticket;
+ }};
+}
+async function step(x){assert.ok(x.waits.length);x.waits.shift()();await tick();await tick()}
+test('a timed run can start a fresh budget after the host deadline passes without pending input',async t=>{
+ let now=Date.now();t.mock.method(Date,'now',()=>now);
+ const file=directory(t),x=await setup(t,file,{config:{maxSwipes:null,sessionMinutes:1}});
+ await x.api.request('start');const previous=x.api.snapshot().session.runId;
+ now+=60000;x.advance(60000);await step(x);
+ assert.equal(x.api.snapshot().session.status,'complete');assert.equal(x.api.snapshot().session.completionReason,'time');
+ assert.equal(x.clicks(),0);assert.equal(x.store.record.checkpoint.pendingAction,null);
+ await x.api.request('start');const current=x.api.snapshot();
+ assert.equal(current.session.status,'running');assert.notEqual(current.session.runId,previous);
+ assert.equal(current.session.count,0);assert.equal(current.verifiedCount,0);assert.equal(x.clicks(),0);
+});
+test('Tinder saves the reserved slot before input and restores count, last card and deadline',async t=>{
+ const file=directory(t);let reserved=false;
+ const x=await setup(t,file,{onClick:(store,runtime)=>{
+  assert.equal(store.record.checkpoint.session.count,1);assert.equal(runtime.count,0);
+  assert.equal(store.record.checkpoint.pendingAction.stage,'reserved');reserved=true;
+ }});
+ await x.api.request('start');await step(x);assert.equal(reserved,true);assert.equal(x.clicks(),1);
+ const id=x.api.snapshot().session.runId;
+ const restored=await setup(t,file);assert.equal(restored.api.snapshot().session.runId,id);
+ assert.equal(restored.api.snapshot().session.count,1);assert.equal(restored.api.snapshot().session.limit,2);
+ await step(restored);assert.equal(restored.clicks(),0);assert.equal(restored.api.snapshot().hasPendingAction,true);
+});
+test('a lost reserve acknowledgment cannot click or verify an ambiguous reservation after restart',async t=>{
+ const file=directory(t);const x=await setup(t,file,{afterWrite:kind=>{if(kind==='reserve')throw Error('lost acknowledgment')}});
+ await x.api.request('start');await step(x);assert.equal(x.clicks(),0);
+ const restored=await setup(t,file,{html:html.replace('fixture-a','fixture-b')});
+ assert.equal(restored.api.snapshot().session.count,1);
+ await restored.api.verifyPending();assert.equal(restored.api.snapshot().hasPendingAction,true);
+ assert.equal(restored.api.snapshot().completionVerified,false);assert.equal(restored.clicks(),0);
+});
+test('Pause after reserve ACK keeps the charged pending slot and cancels the input',async t=>{
+ const file=directory(t);let x;
+ x=await setup(t,file,{afterWrite:kind=>{if(kind==='reserve')x.control('pause')}});
+ await x.api.request('start');await step(x);
+ assert.equal(x.clicks(),0);assert.equal(x.store.record.checkpoint.session.count,1);
+ assert.equal(x.store.record.checkpoint.intent,'paused');assert.equal(x.store.record.checkpoint.pendingAction.stage,'reserved');
+ const restored=await setup(t,file);assert.equal(restored.api.snapshot().session.status,'paused');assert.equal(restored.waits.length,0);
+});
+test('failed reservation storage prevents input and does not downgrade the saved counter',async t=>{
+ const file=directory(t);const x=await setup(t,file,{beforeWrite:kind=>{if(kind==='reserve')throw Error('write unavailable')}});
+ await x.api.request('start');await step(x);assert.equal(x.clicks(),0);
+ assert.equal(x.store.record.checkpoint.session.count,0);assert.equal(x.api.snapshot().completionVerified,false);
+});
+test('final Tinder action stays pending on the same or missing card and verifies two distinct reads without another Like',async t=>{
+ const file=directory(t);const x=await setup(t,file,{config:{maxSwipes:1}});
+ await x.api.request('start');await step(x);
+ assert.equal(x.clicks(),1);assert.equal(x.api.snapshot().session.count,1);
+ assert.equal(x.api.snapshot().completionVerified,false);await x.api.verifyPending();
+ assert.equal(x.api.snapshot().hasPendingAction,true);
+ const card=x.dom.window.document.querySelector('article');card.remove();await x.api.verifyPending();
+ assert.equal(x.api.snapshot().hasPendingAction,true);
+ x.dom.window.document.body.prepend(card);card.setAttribute('data-user-id','fixture-b');
+ await x.api.verifyPending();assert.equal(x.api.snapshot().completionVerified,false);
+ x.advance(1000);await x.api.verifyPending();assert.equal(x.api.snapshot().completionVerified,true);
+ assert.equal(x.api.snapshot().verifiedCount,1);
+ assert.equal(x.store.record.checkpoint.pendingAction,null);assert.equal(x.clicks(),1);
+ await assert.rejects(x.api.request('verifyPending',{expectedRunId:'f'.repeat(32),expectedCount:1}),/changed/i);
+});
+test('Pause at the Tinder cap reports its durable control intent without losing the pending action',async t=>{
+ const x=await setup(t,directory(t),{config:{maxSwipes:1}});
+ await x.api.request('start');await step(x);x.control('pause');
+ assert.equal(x.api.snapshot().session.status,'complete');assert.equal(x.api.snapshot().controlIntent,'paused');
+ assert.equal(x.api.snapshot().hasPendingAction,true);assert.equal(x.clicks(),1);
+});
+test('Stop during a final verification prevents the stale confirmation from clearing its guard',async t=>{
+ const file=directory(t);let x,stop=false;
+ x=await setup(t,file,{config:{maxSwipes:1},beforeWrite:kind=>{if(kind==='verify'&&stop)x.control('stop')}});
+ await x.api.request('start');await step(x);x.dom.window.document.querySelector('article').setAttribute('data-user-id','fixture-b');
+ await x.api.verifyPending();stop=true;x.advance(1000);await x.api.verifyPending();
+ assert.equal(x.store.record.checkpoint.intent,'stopped');assert.ok(x.store.record.checkpoint.pendingAction);
+ assert.equal(x.api.snapshot().completionVerified,false);
+});
+
+test('card changes after reservation never receive a Like or a verified slot',async t=>{
+ const file=directory(t);let x;
+ x=await setup(t,file,{afterWrite:kind=>{if(kind==='reserve')x.dom.window.document.querySelector('article').dataset.userId='fixture-b'}});
+ await x.api.request('start');await step(x);assert.equal(x.clicks(),0);
+ assert.equal(x.store.record.checkpoint.session.count,1);assert.equal(x.store.record.checkpoint.pendingAction.stage,'not-issued');
+ await x.api.verifyPending();x.advance(1000);await x.api.verifyPending();
+ assert.equal(x.api.snapshot().verifiedCount,0);assert.equal(x.api.snapshot().hasPendingAction,true);
+});
+test('a validated never-started saved checkpoint permits guarded fresh Start, but a stopped run does not',async t=>{
+ const file=directory(t),x=await setup(t,file,{config:{maxSwipes:1000}});
+ await x.api.request('pause');assert.equal(x.api.snapshot().session.runId,null);
+ const store=new Store(file),doc=randomUUID();store.attach(doc);
+ const cp={session:plain(x.runtime.checkpoint()),lastCard:null,pendingAction:null,nextFeedRefreshAt:0,intent:'paused',verifiedThroughCount:0};
+ store.write(doc,0,'start',cp);
+ const restored=await setup(t,file,{config:{maxSwipes:1000}});
+ const guard={budgetGuard:{previousStatus:'idle',previousRunId:null,previousCount:0,maxSwipes:1000}};
+ await restored.api.request('start',guard);assert.equal(restored.api.snapshot().session.count,0);
+ restored.control('stop');await assert.rejects(restored.api.request('start',guard),/changed/i);
+});
+test('simultaneous Start requests preserve one run and cannot expand or replay its budget',async t=>{
+ const x=await setup(t,directory(t));
+ const results=await Promise.all([x.api.request('start'),x.api.request('start')]);
+ assert.equal(results[0].session.runId,results[1].session.runId);
+ await step(x);assert.equal(x.clicks(),1);assert.equal(x.api.snapshot().session.count,1);
+});
+
+test('host Stop before the first Start write is durable and cancels that stale start',async t=>{
+ const file=directory(t);let x,finish,entered;
+ const waiting=new Promise(resolve=>entered=resolve);
+ x=await setup(t,file,{beforeWrite:async kind=>{if(kind==='start'){entered();await new Promise(resolve=>finish=resolve)}}});
+ const starting=x.api.request('start');const rejected=assert.rejects(starting,/revision|changed|superseded/);
+ await waiting;x.control('stop');finish();await rejected;
+ const restored=await setup(t,file);assert.equal(restored.api.snapshot().session.status,'idle');assert.equal(restored.clicks(),0);
+ assert.equal(restored.waits.length,0);assert.equal(restored.store.record.checkpoint.intent,'stopped');
+});
+test('a pathname change after reserve ACK cannot click stale Discover controls',async t=>{
+ const file=directory(t);let x;
+ x=await setup(t,file,{afterWrite:kind=>{if(kind==='reserve')x.dom.window.history.pushState({},'', '/app/messages/fixture')}});
+ await x.api.request('start');await step(x);assert.equal(x.clicks(),0);
+ assert.equal(x.store.record.checkpoint.session.count,1);assert.ok(x.store.record.checkpoint.pendingAction);
+});
+test('an issued pending card gets bounded reload checks without spending another slot',async t=>{
+ const x=await setup(t,directory(t));let refresh=0;
+ x.dom.window.SSClient.refreshEmpty=()=>refresh++;
+ await x.api.request('start');await step(x);assert.equal(x.clicks(),1);
+ await x.api.verifyPending();x.advance(300001);await x.api.verifyPending();await tick();
+ assert.equal(refresh,1);assert.equal(x.clicks(),1);assert.equal(x.api.snapshot().session.count,1);
+});
+test('final verification dismisses only the recognized empty match and can refresh a held terminal card',async t=>{
+ const x=await setup(t,directory(t),{config:{maxSwipes:1}});let refresh=0;
+ x.dom.window.SSClient.refreshEmpty=()=>refresh++;
+ await x.api.request('start');await step(x);
+ const overlay=x.dom.window.document.createElement('div');
+ overlay.innerHTML='<div data-testid="match-overlay"><h2>You matched with Fixture</h2><textarea></textarea><button title="Back to Tinder">Close</button></div>';
+ x.dom.window.document.body.append(overlay);overlay.querySelector('button').onclick=()=>overlay.remove();
+ await x.api.verifyPending();assert.equal(overlay.isConnected,false);
+ x.advance(300001);await x.api.verifyPending();await tick();assert.equal(refresh,1);
+ const capture=x.api.prepareEmptyRefresh(x.api.snapshot().session.runId);
+ assert.equal(capture.session.count,1);assert.equal(capture.session.status,'complete');assert.equal(x.clicks(),1);
+});
+test('a final verification storage failure cannot publish success and the issued guard survives reload',async t=>{
+ const file=directory(t),x=await setup(t,file,{config:{maxSwipes:1},beforeWrite:kind=>{if(kind==='verify')throw Error('verification save failed')}});
+ await x.api.request('start');await step(x);x.dom.window.document.querySelector('article').dataset.userId='fixture-b';
+ await x.api.verifyPending();x.advance(1000);await x.api.verifyPending();
+ assert.equal(x.api.snapshot().completionVerified,false);assert.equal(x.api.snapshot().hasPendingAction,true);
+ const restored=await setup(t,file,{config:{maxSwipes:1}});
+ assert.equal(restored.api.snapshot().verifiedCount,0);assert.equal(restored.api.snapshot().hasPendingAction,true);
+ assert.equal(restored.clicks(),0);
+});
+test('weak loading identity waits and can become eligible without a new run',async t=>{
+ const x=await setup(t,directory(t),{html:html.replace(' data-user-id="fixture-a"','')});
+ await x.api.request('start');await step(x);
+ assert.equal(x.clicks(),0);assert.equal(x.api.snapshot().session.status,'running');const run=x.api.snapshot().session.runId;
+ x.dom.window.document.querySelector('article').dataset.userId='fixture-a';
+ await step(x);await step(x);assert.equal(x.clicks(),1);assert.equal(x.api.snapshot().session.runId,run);
+});

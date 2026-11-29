@@ -336,7 +336,7 @@ function videoScrollMedia(visible,name,skip) {
   if(owner.a.class!=='android.view.View'||!inert(owner)||label(owner)||!box||box.x!==b.x||box.width!==b.width)return [];
  }
  if(!owner)return [];
- const likes=visible.filter(n=>n.a.class==='android.widget.Button'&&['Like video','Like video prompt'].includes(label(n))&&sharesPhotoCard(video,n));
+ const likes=visible.filter(n=>n.a.class==='android.widget.Button'&&['Like video','Like video prompt'].includes(label(n))&&sharesPhotoCard(video,n,owner));
  if(likes.length!==1||!likes[0].enabled||likes[0].a.clickable!=='true'||!fullyVisible(likes[0]))return [];
  const action=bounds(likes[0]);
  if(action.x<b.x||action.y<b.y||action.x+action.width>b.x+b.width||action.y+action.height>b.y+b.height)return [];
@@ -400,13 +400,14 @@ function mediaScrollSurface(visible, media, owners, root, alternate) {
  const mediaSurface=surfaces.sort((a,b) => b.height - a.height)[0] || null;
  return alternate ? alternateScrollSurface(visible,owner,display,mediaSurface,alternate) : mediaSurface;
 }
-function sharesPhotoCard(photo, button) {
+function sharesPhotoCard(photo, button, owner=null) {
  const box = bounds(photo);
- for (let p = photo.parent; p; p = p.parent) {
+ for (let p = photo.parent; p && p !== owner; p = p.parent) {
   const b = bounds(p);
   if (!b || b.x !== box.x || b.width !== box.width) continue;
   const sameImage=b.y===box.y&&b.height===box.height;
-  const captionCard=label(button)==='Like photo prompt'&&b.y<box.y&&box.y-b.y<=box.width*.3&&b.y+b.height===box.y+box.height;
+  // Captioned photos and videos keep their Like beside the media body in one card.
+  const captionCard=['Like photo prompt','Like video prompt'].includes(label(button))&&b.y<box.y&&box.y-b.y<=box.width*.3&&b.y+b.height===box.y+box.height;
   if(!sameImage&&!captionCard)continue;
   for (let q = button.parent; q; q = q.parent) if (q === p) return true;
  }
