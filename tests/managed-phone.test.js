@@ -97,11 +97,11 @@ test('only the captured Hinge app ANR supplies its distinct Wait marker',()=>{
  ]){assert.notEqual(bad,hingeAnrXml);assert.equal(knownHingeAnrWait(bad),null);}
 });
 
-function recoveryFixture(t,platform='bumble'){
+function recoveryFixture(t,platform='bumble',emulateDirectory=false){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'managed-boot-recovery-')),dir=path.join(root,'receipts');
  fs.mkdirSync(dir);
  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
- if(process.platform==='win32')for(const directory of [dir,root])emulateWebDirectoryDescriptor(t,directory);
+ if(process.platform==='win32'||emulateDirectory)for(const directory of [dir,root])emulateWebDirectoryDescriptor(t,directory);
  const f=fixture(platform);f.device.boot={phase:'ready',bootId};f.device.installed=true;
  f.phone=new ManagedPhone(platform,f.device,undefined,new BootRecoveryStore(dir));
  const binding={...phones[platform],bootId};let state='dialog',kind='system-ui',nextKind=null,inputs=0,reads=0,uncertain=false,clear=true;
@@ -136,13 +136,15 @@ test('managed Hinge startup recovers its exact app ANR once and observes readine
 });
 
 test('an uncleared Hinge ANR consumes its lost-acknowledgement attempt across restart until a new boot',async t=>{
- const f=recoveryFixture(t,'hinge');f.setKind('hinge-app');f.setClear(false);f.setUncertain(true);
+ // Exercise the Windows directory descriptor fixture on every host.
+ const f=recoveryFixture(t,'hinge',true);f.setKind('hinge-app');f.setClear(false);f.setUncertain(true);
  assert.equal((await f.phone.prepare(()=>true)).ready,false);assert.equal(f.inputs(),1);
  f.phone=new ManagedPhone('hinge',f.device,undefined,new BootRecoveryStore(f.dir));
  assert.equal((await f.phone.prepare(()=>true)).ready,false);assert.equal(f.inputs(),1);
  f.setUncertain(false);f.setClear(true);f.device.boot.bootId='22222222-2222-4222-8222-222222222222';
  assert.equal((await f.phone.prepare(()=>true)).ready,true);assert.equal(f.inputs(),2);
- assert.ok(fs.readdirSync(f.dir).every(name=>name.startsWith('hinge-app-')));
+ assert.deepEqual(fs.readdirSync(f.dir).filter(name=>name!=='.fixture-directory-handle').sort(),
+  [bootId,f.device.boot.bootId].map(id=>'hinge-app-'+id+'.json').sort());
 });
 
 test('Hinge ANR metadata cannot trigger recovery for Bumble or Play installation, and storage failure sends no Wait',async t=>{
@@ -159,11 +161,12 @@ test('Hinge ANR metadata cannot trigger recovery for Bumble or Play installation
 
 test('System UI and Hinge app ANRs reserve separate attempts on the same managed boot',async t=>{
  for(const [first,second]of [['system-ui','hinge-app'],['hinge-app','system-ui']]){
-  const f=recoveryFixture(t,'hinge');f.setKind(first);f.setNextKind(second);
+  const f=recoveryFixture(t,'hinge',true);f.setKind(first);f.setNextKind(second);
   assert.equal((await f.phone.prepare(()=>true)).ready,false);
   assert.equal((await f.phone.prepare(()=>true)).ready,true);
   assert.deepEqual(f.inputKinds,[first,second]);
-  assert.deepEqual(fs.readdirSync(f.dir).sort(),['hinge-'+bootId+'.json','hinge-app-'+bootId+'.json'].sort());
+  assert.deepEqual(fs.readdirSync(f.dir).filter(name=>name!=='.fixture-directory-handle').sort(),
+   ['hinge-'+bootId+'.json','hinge-app-'+bootId+'.json'].sort());
   for(const kind of [first,second]){f.setKind(kind);f.setState('dialog');f.setClear(false);assert.equal((await f.phone.prepare(()=>true)).ready,false);}
   assert.equal(f.inputs(),2);
  }
