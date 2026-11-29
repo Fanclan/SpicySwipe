@@ -2,8 +2,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const emulateWebDirectoryDescriptor=require('./fixtures/web-receipt-directory.cjs');
-const { ManagedPhone, phones, usesManagedPhone, knownSystemUiWait, BootRecoveryStore } = require('../desktop/managed-phone.cjs');
+const { ManagedPhone, phones, usesManagedPhone, knownSystemUiWait, knownHingeAnrWait, BootRecoveryStore } = require('../desktop/managed-phone.cjs');
 const systemUiXml=fs.readFileSync(path.join(__dirname,'fixtures/mobile/managed-system-ui-anr.xml'),'utf8');
+const hingeAnrXml=fs.readFileSync(path.join(__dirname,'fixtures/mobile/managed-hinge-anr.xml'),'utf8');
 const bootId='11111111-1111-4111-8111-111111111111';
 
 function fixture(platform) {
@@ -74,29 +75,112 @@ test('only the complete native System UI startup dialog supplies its Wait target
  for(const xml of variants){assert.notEqual(xml,systemUiXml);assert.equal(knownSystemUiWait(xml),null);}
 });
 
-function recoveryFixture(t){
+test('only the captured Hinge app ANR supplies its distinct Wait marker',()=>{
+ const dialog=knownHingeAnrWait(hingeAnrXml);
+ assert.ok(dialog);assert.match(dialog.key,/^[a-f0-9]{64}$/);
+ assert.deepEqual(dialog.wait,{x:50,y:692,width:620,height:96});
+ assert.notEqual(dialog.key,knownSystemUiWait(systemUiXml).key);
+ assert.equal(knownSystemUiWait(hingeAnrXml),null);assert.equal(knownHingeAnrWait(systemUiXml),null);
+ const change=(id,edit)=>hingeAnrXml.replace(/<node\b[^>]*>/g,tag=>tag.includes('resource-id="android:id/'+id+'"')?edit(tag):tag);
+ for(const bad of [
+  hingeAnrXml.replace("Hinge isn't responding","Bumble isn't responding"),
+  hingeAnrXml.replace("Hinge isn't responding",'Sign in to Hinge'),
+  hingeAnrXml.replace('text="Wait"','text="Sign in"'),
+  hingeAnrXml.replace('android:id/aerr_wait','android:id/button1'),
+  hingeAnrXml.replace('package="android"','package="co.hinge.app"'),
+  hingeAnrXml.replace('</hierarchy>','<node package="android" /></hierarchy>'),
+  change('aerr_wait',tag=>tag.replace('[50,692][670,788]','[50,596][670,692]')),
+  change('aerr_wait',tag=>tag.replace('enabled="true"','enabled="false"')),
+  change('aerr_close',tag=>tag.replace('text="Close app"','text="Reset app"')),
+  change('parentPanel',tag=>tag.replace('hint=""','hint="Message"')),
+  change('parentPanel',tag=>tag.replace('class="android.widget.LinearLayout"','class="android.widget.EditText"')),
+ ]){assert.notEqual(bad,hingeAnrXml);assert.equal(knownHingeAnrWait(bad),null);}
+});
+
+function recoveryFixture(t,platform='bumble'){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'managed-boot-recovery-')),dir=path.join(root,'receipts');
  fs.mkdirSync(dir);
  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
  if(process.platform==='win32')for(const directory of [dir,root])emulateWebDirectoryDescriptor(t,directory);
- const f=fixture('bumble');f.device.boot={phase:'ready',bootId};f.device.installed=true;
- f.phone=new ManagedPhone('bumble',f.device,undefined,new BootRecoveryStore(dir));
- const binding={...phones.bumble,bootId};let state='dialog',inputs=0,reads=0,uncertain=false,clear=true;
+ const f=fixture(platform);f.device.boot={phase:'ready',bootId};f.device.installed=true;
+ f.phone=new ManagedPhone(platform,f.device,undefined,new BootRecoveryStore(dir));
+ const binding={...phones[platform],bootId};let state='dialog',kind='system-ui',nextKind=null,inputs=0,reads=0,uncertain=false,clear=true;
+ const inputKinds=[],marker=scope=>scope==='system-ui'?knownSystemUiWait(systemUiXml):{key:'a'.repeat(64),wait:{x:50,y:692,width:620,height:96}};
  f.device.managedStartupState=async(observed,pkg,valid)=>{
-  assert.equal(valid(),true);assert.deepEqual(observed,{...binding,bootId:f.device.boot.bootId});assert.equal(pkg,'com.bumble.app');reads++;
-  return state==='dialog'?{ready:false,systemUi:knownSystemUiWait(systemUiXml)}:{ready:state==='ready',systemUi:null};
+  assert.equal(valid(),true);assert.deepEqual(observed,{...binding,bootId:f.device.boot.bootId});assert.equal(pkg,platform==='hinge'?'co.hinge.app':'com.bumble.app');reads++;
+  return state==='dialog'?{ready:false,systemUi:kind==='system-ui'?marker(kind):null,...(kind==='hinge-app'?{hingeAnr:marker(kind)}:{})}:{ready:state==='ready',systemUi:null};
  };
- f.device.waitForManagedSystemUi=async(observed,pkg,key,valid,reserve)=>{
-  assert.equal(valid(),true);assert.equal(key,knownSystemUiWait(systemUiXml).key);
+ const wait=scope=>async(observed,pkg,key,valid,reserve)=>{
+  assert.equal(valid(),true);assert.equal(key,marker(scope).key);assert.equal(scope,kind);
   if(!reserve())return false;
-  assert.ok(fs.readdirSync(dir).some(name=>name.endsWith('.json')));inputs++;
-  if(clear)state='ready';
+  assert.ok(fs.readdirSync(dir).some(name=>name.endsWith('.json')));inputs++;inputKinds.push(scope);
+  if(clear){if(nextKind){kind=nextKind;nextKind=null;}else state='ready';}
   if(uncertain)throw Object.assign(Error('lost acknowledgement'),{code:'ANDROID_COMMAND_FAILED'});
   return true;
  };
+ f.device.waitForManagedSystemUi=wait('system-ui');f.device.waitForManagedHingeAnr=wait('hinge-app');
  return {...f,dir,inputs:()=>inputs,reads:()=>reads,setState:value=>state=value,
-  setClear:value=>clear=value,setUncertain:value=>uncertain=value};
+  setClear:value=>clear=value,setUncertain:value=>uncertain=value,setKind:value=>kind=value,setNextKind:value=>nextKind=value,inputKinds};
 }
+
+test('managed Hinge startup recovers its exact app ANR once and observes readiness after lost acknowledgement',async t=>{
+ for(const uncertain of [false,true]){
+  const f=recoveryFixture(t,'hinge');f.setKind('hinge-app');f.setUncertain(uncertain);
+  assert.equal((await f.phone.prepare(()=>true)).ready,true);assert.equal(f.inputs(),1);assert.ok(f.reads()>=2);
+  assert.deepEqual(f.calls,['select','open hinge']);
+  const file=path.join(f.dir,'hinge-app-'+bootId+'.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),{version:1,kind:'hinge-app',package:'co.hinge.app',...phones.hinge,bootId});
+  f.setState('dialog');f.setClear(false);f.phone=new ManagedPhone('hinge',f.device,undefined,new BootRecoveryStore(f.dir));
+  const blocked=await f.phone.prepare(()=>true);assert.equal(blocked.ready,false);assert.equal(f.inputs(),1);assert.match(blocked.detail,/Hinge/);
+ }
+});
+
+test('an uncleared Hinge ANR consumes its lost-acknowledgement attempt across restart until a new boot',async t=>{
+ const f=recoveryFixture(t,'hinge');f.setKind('hinge-app');f.setClear(false);f.setUncertain(true);
+ assert.equal((await f.phone.prepare(()=>true)).ready,false);assert.equal(f.inputs(),1);
+ f.phone=new ManagedPhone('hinge',f.device,undefined,new BootRecoveryStore(f.dir));
+ assert.equal((await f.phone.prepare(()=>true)).ready,false);assert.equal(f.inputs(),1);
+ f.setUncertain(false);f.setClear(true);f.device.boot.bootId='22222222-2222-4222-8222-222222222222';
+ assert.equal((await f.phone.prepare(()=>true)).ready,true);assert.equal(f.inputs(),2);
+ assert.ok(fs.readdirSync(f.dir).every(name=>name.startsWith('hinge-app-')));
+});
+
+test('Hinge ANR metadata cannot trigger recovery for Bumble or Play installation, and storage failure sends no Wait',async t=>{
+ for(const [platform,installed]of [['bumble',true],['hinge',false]]){
+  const f=recoveryFixture(t,platform);f.device.installed=installed;
+  f.device.managedStartupState=async()=>({ready:false,systemUi:null,hingeAnr:{key:'a'.repeat(64),wait:{x:50,y:692,width:620,height:96}}});
+  assert.equal((await f.phone.prepare(()=>true)).ready,false);assert.equal(f.inputs(),0);
+  assert.deepEqual(fs.readdirSync(f.dir),[]);
+ }
+ const f=recoveryFixture(t,'hinge');f.setKind('hinge-app');
+ f.phone.recoveryStore={reserve(){throw Error('receipt storage unavailable')}};
+ await assert.rejects(f.phone.prepare(()=>true),/storage unavailable/);assert.equal(f.inputs(),0);
+});
+
+test('System UI and Hinge app ANRs reserve separate attempts on the same managed boot',async t=>{
+ for(const [first,second]of [['system-ui','hinge-app'],['hinge-app','system-ui']]){
+  const f=recoveryFixture(t,'hinge');f.setKind(first);f.setNextKind(second);
+  assert.equal((await f.phone.prepare(()=>true)).ready,false);
+  assert.equal((await f.phone.prepare(()=>true)).ready,true);
+  assert.deepEqual(f.inputKinds,[first,second]);
+  assert.deepEqual(fs.readdirSync(f.dir).sort(),['hinge-'+bootId+'.json','hinge-app-'+bootId+'.json'].sort());
+  for(const kind of [first,second]){f.setKind(kind);f.setState('dialog');f.setClear(false);assert.equal((await f.phone.prepare(()=>true)).ready,false);}
+  assert.equal(f.inputs(),2);
+ }
+});
+
+test('the Hinge recovery receipt is scope-bound, durable across instances, and independent of legacy System UI receipts',t=>{
+ const f=recoveryFixture(t,'hinge'),a=new BootRecoveryStore(f.dir),b=new BootRecoveryStore(f.dir),binding={...phones.hinge,bootId};
+ assert.equal(a.reserve(binding),true);const legacy=fs.readFileSync(path.join(f.dir,'hinge-'+bootId+'.json'),'utf8');
+ assert.equal(a.reserve(binding,'hinge-app'),true);assert.equal(b.reserve(binding,'hinge-app'),false);
+ assert.equal(fs.readFileSync(path.join(f.dir,'hinge-'+bootId+'.json'),'utf8'),legacy);
+ assert.throws(()=>a.reserve({...phones.bumble,bootId},'hinge-app'),/Hinge|scope|managed/i);
+ for(const invalid of ['unknown','co.hinge.app','../hinge-app'])assert.throws(()=>a.reserve(binding,invalid),/scope|recovery/i);
+ const next={...binding,bootId:'22222222-2222-4222-8222-222222222222'};
+ fs.writeFileSync(path.join(f.dir,'hinge-app-'+next.bootId+'.json'),'');
+ assert.equal(a.reserve(next,'hinge-app'),false,'an incomplete reservation must stay consumed');
+ assert.equal(a.reserve(next),true,'an app reservation must not suppress the separate System UI attempt');
+});
 
 test('managed startup opens the app first and reports ready only after the reserved Wait clears its blocker',async t=>{
  const f=recoveryFixture(t);

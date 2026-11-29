@@ -6,9 +6,9 @@ const phones = Object.freeze({
   bumble: { serial: 'emulator-5556', avd: 'SpicySwipe_Bumble_API_36' }
 });
 
-// Parse only the observed Android system dialog. No app content, generic ANR,
+// Parse only the observed Android startup dialogs. No app content, generic ANR,
 // extra action, or partial hierarchy is allowed to supply a Wait coordinate.
-function knownSystemUiWait(xml){
+function knownStartupAnrWait(xml,title){
  if(typeof xml!=='string'||Buffer.byteLength(xml)>16384)return null;
  const source=xml.trim().replace(/^<\?xml\s+version=(["'])1\.0\1(?:\s+encoding=(["'])UTF-8\2)?(?:\s+standalone=(["'])(?:yes|no)\3)?\s*\?>/,'').trim();
  const root=/^<hierarchy\s+rotation="0"\s*>([\s\S]*)<\/hierarchy>$/.exec(source);
@@ -37,7 +37,7 @@ function knownSystemUiWait(xml){
   [2,'android.widget.LinearLayout','parentPanel','',[0,0,620,328]],
   [3,'android.widget.LinearLayout','topPanel','',[0,0,620,90]],
   [4,'android.widget.LinearLayout','title_template','',[0,0,620,90]],
-  [5,'android.widget.TextView','alertTitle',"System UI isn't responding",[48,36,524,54]],
+  [5,'android.widget.TextView','alertTitle',title,[48,36,524,54]],
   [3,'android.widget.FrameLayout','customPanel','',[0,90,620,238]],
   [7,'android.widget.FrameLayout','custom','',[0,90,620,238]],
   [8,'android.widget.LinearLayout','','',[0,90,620,238]],
@@ -55,20 +55,24 @@ function knownSystemUiWait(xml){
  }
  return {key:createHash('sha256').update(JSON.stringify(nodes)).digest('hex'),wait:{...nodes[11].box}};
 }
+function knownSystemUiWait(xml){return knownStartupAnrWait(xml,"System UI isn't responding");}
+function knownHingeAnrWait(xml){return knownStartupAnrWait(xml,"Hinge isn't responding");}
 
 // A consumed receipt is never replaced or removed, even after an uncertain tap
 // or a partially failed write. Separate files make concurrent reservations safe.
 class BootRecoveryStore{
  constructor(directory){this.directory=directory;}
- reserve(binding){
+ reserve(binding,kind='system-ui'){
   const platform=Object.keys(phones).find(p=>phones[p].serial===binding?.serial&&phones[p].avd===binding?.avd);
   if(!platform||typeof binding.bootId!=='string'||! /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(binding.bootId))
    throw Error('A current managed phone boot binding is required for startup recovery.');
-  const file=path.join(this.directory,platform+'-'+binding.bootId+'.json');let fd;
+  if(!['system-ui','hinge-app'].includes(kind)||kind==='hinge-app'&&platform!=='hinge')
+   throw Error('The startup recovery scope must match the managed Hinge app or Android System UI.');
+  const file=path.join(this.directory,platform+(kind==='hinge-app'?'-app':'')+'-'+binding.bootId+'.json');let fd;
   try{
    fs.mkdirSync(this.directory,{recursive:true,mode:0o700});
    try{fd=fs.openSync(file,'wx',0o600)}catch(error){if(error.code==='EEXIST')return false;throw error}
-   fs.writeFileSync(fd,JSON.stringify({version:1,serial:binding.serial,avd:binding.avd,bootId:binding.bootId}));
+   fs.writeFileSync(fd,JSON.stringify({version:1,...(kind==='hinge-app'?{kind,package:'co.hinge.app'}:{}),serial:binding.serial,avd:binding.avd,bootId:binding.bootId}));
    fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;
    for(const directory of [this.directory,path.dirname(this.directory)]){
     const dir=fs.openSync(directory,'r');try{fs.fsyncSync(dir)}finally{fs.closeSync(dir)}
@@ -132,11 +136,15 @@ class ManagedPhone {
       {hinge:'co.hinge.app',bumble:'com.bumble.app'}[this.platform]:'com.android.vending';
     const owned=()=>isCurrent()&&this.device.serial===serial;
     let state=await this.device.managedStartupState(binding,expectedPackage,owned);check();
-    if(!state.ready&&state.systemUi&&this.recoveryStore){
+    const recoveryFor=state=>state.systemUi?{kind:'system-ui',marker:state.systemUi,method:'waitForManagedSystemUi',name:'Android System UI'}:
+      installed&&this.platform==='hinge'&&state.hingeAnr?{kind:'hinge-app',marker:state.hingeAnr,method:'waitForManagedHingeAnr',name:'Hinge'}:null;
+    const recovery=recoveryFor(state);let attemptedKind=null;
+    if(!state.ready&&recovery&&this.recoveryStore){
       let reserved=false;
+      attemptedKind=recovery.kind;
       try{
-        await this.device.waitForManagedSystemUi(binding,expectedPackage,state.systemUi.key,owned,()=>{
-          check();reserved=this.recoveryStore.reserve(binding);return reserved;
+        await this.device[recovery.method](binding,expectedPackage,recovery.marker.key,owned,()=>{
+          check();reserved=this.recoveryStore.reserve(binding,recovery.kind);return reserved;
         });
       }catch(error){
         check();
@@ -148,12 +156,14 @@ class ManagedPhone {
     }
     if(!state.ready&&state.attention===true)return {ready:false,previewReady:true,phase:'attention',serial,needsInstall:!installed,
       detail:'Check the phone to continue.'};
+    const remaining=recoveryFor(state);
     if(!state.ready)return {ready:false,phase:'booting',serial,needsInstall:!installed,
-      detail:state.systemUi?'Android System UI still needs attention. Its startup Wait will not be repeated on this boot.':
+      detail:remaining?(remaining.kind===attemptedKind?
+        remaining.name+' still needs attention. Its startup Wait will not be repeated on this boot.':'Waiting for '+remaining.name+' startup recovery.'):
         'Waiting for the app to become visible. Check the phone if another dialog needs attention.'};
     return { ready: true, phase: target, serial, needsInstall: !installed,
       detail: installed ? 'Your app is open.' : 'Sign in to Google Play on this phone and install the app.' };
   }
 }
 
-module.exports = { phones, usesManagedPhone, ManagedPhone, knownSystemUiWait, BootRecoveryStore };
+module.exports = { phones, usesManagedPhone, ManagedPhone, knownSystemUiWait, knownHingeAnrWait, BootRecoveryStore };

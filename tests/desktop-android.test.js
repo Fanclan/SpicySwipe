@@ -731,6 +731,71 @@ async function managedStartupFixture(t){
  return {...f,setWindow:value=>window=value,setXml:value=>xml=value,setBoot:value=>boot=value,setAvd:value=>avd=value,
   setHook:value=>hook=value,setWidth:value=>width=value,window:()=>window,xml:()=>xml,windows:()=>windows,hierarchies:()=>hierarchies};
 }
+async function managedHingeAnrFixture(t){
+ const f=await managedStartupFixture(t);
+ f.setWindow(systemUiWindows('co.hinge.app/.ui.AppActivity').replaceAll('Application Not Responding: com.android.systemui','Application Not Responding: co.hinge.app'));
+ f.setXml(f.xml().replace("System UI isn't responding","Hinge isn't responding"));
+ return f;
+}
+test('managed startup recognizes only the exact visible Hinge ANR on its canonical phone and current boot',async t=>{
+ for(const mode of ['hinge','full-component','launcher','wrong-activity','wrong-window','system-ui-title','unknown-title','wrong-owner','wrong-package','wrong-type','wrong-display','hidden','not-ready','not-shown','not-system-error','duplicate-focus','changed-window','changed-boot','other-phone','other-target']){
+  const f=await managedHingeAnrFixture(t),binding={...managedBinding};
+  const edits={
+   'full-component':['co.hinge.app/.ui.AppActivity','co.hinge.app/co.hinge.app.ui.AppActivity'],
+   launcher:['co.hinge.app/.ui.AppActivity',launcher],'wrong-activity':['co.hinge.app/.ui.AppActivity','co.hinge.app/.OtherActivity'],
+   'wrong-window':['Application Not Responding: co.hinge.app','Application Not Responding: com.bumble.app'],
+   'wrong-owner':['mOwnerUid=1000','mOwnerUid=10123'],'wrong-package':['package=android','package=co.hinge.app'],
+   'wrong-type':['ty=SYSTEM_ALERT','ty=APPLICATION_ATTACHED_DIALOG'],'wrong-display':['mDisplayId=0','mDisplayId=1'],
+   hidden:['isVisible=true','isVisible=false'],'not-ready':['isReadyForDisplay()=true','isReadyForDisplay()=false'],
+   'not-shown':['shown=true','shown=false'],'not-system-error':['SYSTEM_ERROR','OTHER_FLAG']};
+  if(edits[mode])f.setWindow(f.window().replaceAll(...edits[mode]));
+  if(mode==='system-ui-title')f.setXml(f.xml().replace("Hinge isn't responding","System UI isn't responding"));
+  if(mode==='unknown-title')f.setXml(f.xml().replace("Hinge isn't responding","Other app isn't responding"));
+  if(mode==='duplicate-focus')f.setWindow(f.window()+'\nmCurrentFocus=Window{def456 u0 Other}');
+  if(mode==='changed-window')f.setHook(args=>{if(args.includes('uiautomator'))f.setWindow(f.window().replaceAll('abc123','def456'))});
+  if(mode==='changed-boot')f.setHook(args=>{if(args.includes('uiautomator'))f.setBoot('ffffffff-ffff-4fff-9fff-ffffffffffff')});
+  if(mode==='other-phone'){Object.assign(binding,require('../desktop/managed-phone.cjs').phones.bumble);f.android.serial=binding.serial;f.setAvd(binding.avd);}
+  const state=await f.android.managedStartupState(binding,mode==='other-target'?'com.android.vending':'co.hinge.app',()=>true).catch(()=>null);
+  assert.equal(Boolean(state?.hingeAnr),['hinge','full-component'].includes(mode),mode);
+  assert.equal(Boolean(state?.ready),false,mode);assert.equal(Boolean(state?.systemUi),false,mode);
+  if(state?.hingeAnr){assert.match(state.hingeAnr.key,/^[a-f0-9]{64}$/);assert.deepEqual(state.hingeAnr.wait,{x:50,y:692,width:620,height:96});assert.ok(f.windows()>=2);assert.ok(f.hierarchies()>0);}
+  assert.equal(f.calls.filter(c=>c.args.includes('input')&&!c.args.includes('dumpsys')).length,0,mode);
+ }
+});
+test('managed Hinge ANR Wait reserves synchronously after final boot and window checks and sends at most one input',async t=>{
+ for(const mode of ['wait','different-key','system-ui-window','system-ui-title','outside-display','changed-boot','changed-final-focus','false','async','storage','cancel','binding','lost','other-phone','other-target']){
+  const f=await managedHingeAnrFixture(t),binding={...managedBinding};let reservations=0,boots=0;
+  const key=require('../desktop/managed-phone.cjs').knownHingeAnrWait(f.xml()).key;
+  if(mode==='system-ui-window')f.setWindow(systemUiWindows('co.hinge.app/.ui.AppActivity'));
+  if(mode==='system-ui-title')f.setXml(f.xml().replace("Hinge isn't responding","System UI isn't responding"));
+  if(mode==='outside-display')f.setWidth(600);
+  if(mode==='other-phone'){Object.assign(binding,require('../desktop/managed-phone.cjs').phones.bumble);f.android.serial=binding.serial;f.setAvd(binding.avd);}
+  f.setHook(args=>{
+   if(mode==='changed-boot'&&args.includes('uiautomator'))f.setBoot('ffffffff-ffff-4fff-9fff-ffffffffffff');
+   if(mode==='changed-final-focus'&&args.at(-1)==='/proc/sys/kernel/random/boot_id'&&++boots===2)f.setWindow(homeWindows());
+   if(args.includes('tap')){assert.equal(reservations,1);assert.deepEqual(args.slice(-3),['tap','360','740']);if(mode==='lost')throw Object.assign(Error('lost acknowledgement'),{code:1});}
+  });
+  const operation=f.android.waitForManagedHingeAnr(binding,mode==='other-target'?'com.android.vending':'co.hinge.app',mode==='different-key'?'f'.repeat(64):key,()=>true,()=>{
+   reservations++;assert.equal(f.calls.at(-1).args.at(-1),'window');
+   if(mode==='storage')throw Error('reservation save failed');if(mode==='false')return false;if(mode==='async')return Promise.resolve(true);
+   if(mode==='cancel')f.android.cancelInput();if(mode==='binding')binding.bootId='ffffffff-ffff-4fff-9fff-ffffffffffff';return true;
+  });
+  if(['changed-boot','storage','cancel','binding','lost','other-phone','other-target'].includes(mode))await assert.rejects(operation,undefined,mode);
+  else assert.equal(await operation,mode==='wait',mode);
+  const inputs=f.calls.filter(c=>c.args.includes('input')&&!c.args.includes('dumpsys'));
+  assert.equal(inputs.length,['wait','lost'].includes(mode)?1:0,mode);
+  if(['different-key','system-ui-window','system-ui-title','outside-display','changed-boot','changed-final-focus','other-phone','other-target'].includes(mode))assert.equal(reservations,0,mode);
+ }
+});
+test('managed Hinge and System UI Wait markers cannot authorize one another',async t=>{
+ const hinge=await managedHingeAnrFixture(t),system=await managedStartupFixture(t),parser=require('../desktop/managed-phone.cjs');
+ const h=parser.knownHingeAnrWait(hinge.xml()),s=parser.knownSystemUiWait(system.xml());assert.notEqual(h.key,s.key);
+ const reserve=()=>assert.fail('A different dialog cannot reserve an input');
+ assert.equal(await hinge.android.waitForManagedSystemUi({...managedBinding},'co.hinge.app',s.key,()=>true,reserve),false);
+ assert.equal(await system.android.waitForManagedHingeAnr({...managedBinding},'co.hinge.app',h.key,()=>true,reserve),false);
+ assert.equal(await hinge.android.waitForManagedHingeAnr({...managedBinding},'co.hinge.app',s.key,()=>true,reserve),false);
+ assert.equal(hinge.calls.concat(system.calls).filter(c=>c.args.includes('tap')).length,0);
+});
 test('managed startup requires a stable boot and focused base app, leaving all dialogs untouched',async t=>{
  for(const mode of ['app','dialog','hidden','unknown','stale-window','stale-boot']){
   const f=await managedStartupFixture(t),app='co.hinge.app/.MainActivity';

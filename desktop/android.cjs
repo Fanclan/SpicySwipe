@@ -60,10 +60,13 @@ function managedStartupWindow(output, expectedPackage) {
     if(!managedLaunchers.has(pkg)&&!['android','com.android.systemui'].includes(pkg))
       return {kind:'attention',key:JSON.stringify([focus[0],component])};
   }
-  if(!visible||(pkg!==expectedPackage&&!managedLaunchers.has(pkg))||
-     !/^mCurrentFocus=Window\{[a-f\d]+ u0 Application Not Responding: com\.android\.systemui\}$/i.test(focus[0])||
-     !one(/\bmOwnerUid=(\d+)/g,'1000')||!one(/\bpackage=(\S+)/g,'android')||
-     !one(/\bty=([A-Z_]+)/g,'SYSTEM_ALERT')||!/^\s*pfl=.*\bSYSTEM_ERROR\b/m.test(block))return null;
+  const systemError=visible&&one(/\bmOwnerUid=(\d+)/g,'1000')&&one(/\bpackage=(\S+)/g,'android')&&
+    one(/\bty=([A-Z_]+)/g,'SYSTEM_ALERT')&&/^\s*pfl=.*\bSYSTEM_ERROR\b/m.test(block);
+  if(systemError&&expectedPackage==='co.hinge.app'&&component===normalizedComponent('co.hinge.app/.ui.AppActivity')&&
+     /^mCurrentFocus=Window\{[a-f\d]+ u0 Application Not Responding: co\.hinge\.app\}$/i.test(focus[0]))
+    return {kind:'hinge-app',key:JSON.stringify([focus[0],component])};
+  if(!systemError||(pkg!==expectedPackage&&!managedLaunchers.has(pkg))||
+     !/^mCurrentFocus=Window\{[a-f\d]+ u0 Application Not Responding: com\.android\.systemui\}$/i.test(focus[0]))return null;
   return {kind:'system-ui',key:JSON.stringify([focus[0],component])};
 }
 
@@ -219,8 +222,8 @@ class Android {
     await owner.boot();
     const before=managedStartupWindow(await run(['dumpsys','window']),expectedPackage);
     if(!before)return unavailable;
-    let systemUi=null;
-    if(before.kind==='system-ui'){
+    let systemUi=null,hingeAnr=null;
+    if(['system-ui','hinge-app'].includes(before.kind)){
       const dimensions=await this._dimensions(serial);check();
       const dumpPath='/data/local/tmp/spicyswipe-'+randomUUID()+'.xml';
       try{
@@ -228,8 +231,10 @@ class Android {
         if(/error|exception|could not|failed/i.test(status))return unavailable;
         const xml=await run(['cat',dumpPath]);
         if(!xml.trim().startsWith('<')||Buffer.byteLength(xml)>1024*1024)return unavailable;
-        systemUi=require('./managed-phone.cjs').knownSystemUiWait(xml);
-        const b=systemUi?.wait;
+        const parser=require('./managed-phone.cjs');
+        if(before.kind==='hinge-app')hingeAnr=parser.knownHingeAnrWait(xml);
+        else systemUi=parser.knownSystemUiWait(xml);
+        const b=(hingeAnr||systemUi)?.wait;
         if(!b||!['x','y','width','height'].every(k=>Number.isInteger(b[k]))||b.x<0||b.y<0||b.width<=0||b.height<=0||
            b.x+b.width>dimensions.width||b.y+b.height>dimensions.height)return unavailable;
       }finally{
@@ -239,7 +244,7 @@ class Android {
     await owner.boot();check();
     const after=managedStartupWindow(await run(['dumpsys','window']),expectedPackage);
     if(!after||after.kind!==before.kind||after.key!==before.key)return unavailable;
-    return {ready:before.kind==='ready',systemUi,...(before.kind==='attention'?{attention:true}:{})};
+    return {ready:before.kind==='ready',systemUi,...(hingeAnr?{hingeAnr}:{}),...(before.kind==='attention'?{attention:true}:{})};
   }
 
   async waitForManagedSystemUi(binding, expectedPackage, expectedKey, valid, reserve) {
@@ -250,6 +255,21 @@ class Android {
     const {x,y,width,height}=observed.systemUi.wait;
     // No await between this durable, synchronous reservation and the guarded
     // native input. An uncertain acknowledgement must be observed, never replayed.
+    if(reserve()!==true)return false;
+    check();
+    await this._guardedOn(serial,epoch,['shell','input','tap',String(Math.round(x+width/2)),String(Math.round(y+height/2))],()=>{check();return true});
+    return true;
+  }
+
+  async waitForManagedHingeAnr(binding, expectedPackage, expectedKey, valid, reserve) {
+    if(expectedPackage!=='co.hinge.app'||typeof reserve!=='function'||!/^[a-f\d]{64}$/.test(expectedKey||''))
+      throw Error('A current Hinge app marker and durable reservation are required.');
+    const owner=this._managedStartupOwner(binding,expectedPackage,valid),{serial,epoch,check}=owner;
+    const observed=await this.managedStartupState(binding,expectedPackage,()=>{check();return true});check();
+    if(observed.ready||observed.hingeAnr?.key!==expectedKey)return false;
+    const {x,y,width,height}=observed.hingeAnr.wait;
+    // The final window read follows boot verification. No asynchronous work may
+    // intervene between the synchronous receipt and this one guarded Wait tap.
     if(reserve()!==true)return false;
     check();
     await this._guardedOn(serial,epoch,['shell','input','tap',String(Math.round(x+width/2)),String(Math.round(y+height/2))],()=>{check();return true});
