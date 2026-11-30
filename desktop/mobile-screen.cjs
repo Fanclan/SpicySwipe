@@ -456,6 +456,42 @@ function alternateScrollSurface(visible,owner,display,mediaSurface,geometry) {
  geometry.newChoiceLane=candidates[0].clipped;
  return candidates[0].bounds;
 }
+// A compressed caption card can clip its Like before the native button begins.
+// Its empty wrappers prove only the known layout; they never become a control.
+function clippedCaptionVideo(visible,video,owner,kids) {
+ const media=video.parent,card=media?.parent,outer=card?.parent,parts=kids(card);
+ const [backdrop,heading,body,audio,like]=parts,button=kids(audio)[0],inner=kids(like)[0];
+ const player=kids(media).find(n=>n!==video),frame=kids(player)[0],texture=kids(frame)[0];
+ const forbidden=['long-clickable','scrollable','focused','checkable','checked','selected','password','editable','context-clickable'];
+ const cleanNode=n=>n?.enabled&&n.visible&&n.a.package===PACKAGE&&!n.a['resource-id']&&!n.a.hint&&!n.a.text&&
+  !forbidden.some(key=>n.a[key]==='true');
+ const passive=n=>cleanNode(n)&&n.a.clickable==='false'&&n.a.focusable!=='true';
+ const view=n=>passive(n)&&n.a.class==='android.view.View';
+ const same=(a,b)=>Boolean(a&&b&&bounds(a)&&a.a.bounds===b.a.bounds);
+ const inside=(a,b)=>a&&b&&a.x>=b.x&&a.y>=b.y&&a.x+a.width<=b.x+b.width&&a.y+a.height<=b.y+b.height;
+ if(!card||outer?.parent!==owner||kids(outer).length!==1||parts.length!==5||body!==media||
+    ![outer,card,backdrop,heading,media,video,audio,like,inner].every(view)||
+    ![player,frame,texture].every(passive)||!same(outer,card)||!same(like,inner)||
+    parts.some((n,i)=>n.a['drawing-order']!==String(i))||
+    [[outer,0],[card,0],[video,0],[player,2],[frame,1],[texture,1]].some(([n,order])=>n.a['drawing-order']!==String(order))||
+    kids(backdrop).length||kids(heading).length||kids(audio).length!==1||kids(like).length!==1||kids(inner).length||
+    inner.a['drawing-order']!=='0'||button?.a['drawing-order']!=='0'||!cleanNode(button)||
+    button.a.class!=='android.widget.Button'||button.a.clickable!=='true'||label(button)!=='Unmute video'||kids(button).length||
+    !/^Video prompt: \S/.test(label(heading))||
+    [outer,card,backdrop,media,audio,like,inner].some(label)||
+    visible.some(n=>['Like video','Like video prompt'].includes(label(n))))return false;
+ const c=bounds(card),m=bounds(media),v=bounds(owner),back=bounds(backdrop),title=bounds(heading),a=bounds(audio),b=bounds(button),clip=bounds(like);
+ if(!c||!m||!v||!back||!a||!b||!clip||!fullyVisible(card)||!fullyVisible(heading)||!fullyVisible(like)||
+    c.y!==v.y||c.y+c.height!==v.y+v.height||c.x!==m.x||c.width!==m.width||m.y+m.height!==c.y+c.height||
+    back.x!==c.x||back.width!==c.width||back.y!==c.y||back.y+back.height!==m.y||back.height>c.width*.3||!inside(title,back))return false;
+ // Native controls use a 136-wide wrapper around a 96-wide button, inset20.
+ // The remaining visible band must end before that button could be visible.
+ const scale=c.width/640;
+ return a.x===c.x+32*scale&&a.y===m.y+8*scale&&a.width===576*scale&&a.height===96*scale&&
+  b.x===c.x+8*scale&&b.y===a.y&&b.width===96*scale&&b.height===96*scale&&inside(b,m)&&
+  clip.x+clip.width===c.x+c.width&&clip.width===136*scale&&clip.y>=m.y&&
+  clip.y+clip.height===c.y+c.height&&clip.height<=20*scale;
+}
 // A video can supply navigation evidence without supplying identity or a Like target.
 function videoScrollMedia(visible,name,skip) {
  const kids=n=>visible.filter(child=>child.parent===n);
@@ -478,6 +514,7 @@ function videoScrollMedia(visible,name,skip) {
  }
  if(!owner)return [];
  const likes=visible.filter(n=>n.a.class==='android.widget.Button'&&['Like video','Like video prompt'].includes(label(n))&&sharesPhotoCard(video,n,owner));
+ if(likes.length===0&&clippedCaptionVideo(visible,video,owner,kids))return [video];
  if(likes.length!==1||!likes[0].enabled||likes[0].a.clickable!=='true'||!fullyVisible(likes[0]))return [];
  const action=bounds(likes[0]);
  if(action.x<b.x||action.y<b.y||action.x+action.width>b.x+b.width||action.y+action.height>b.y+b.height)return [];
