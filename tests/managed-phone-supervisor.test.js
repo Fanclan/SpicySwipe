@@ -43,7 +43,7 @@ function shutdown(child, output, timeoutMs = 2000) {
 
 function descendantState(pid) {
   try { return fs.readFileSync('/proc/' + pid + '/stat', 'utf8').split(') ')[1][0]; }
-  catch (e) { if (e.code !== 'ENOENT') throw e; }
+  catch (e) { if (e.code !== 'ENOENT' && e.code !== 'ESRCH') throw e; }
 }
 
 async function waitForDescendant(pid, {readState = descendantState, timeoutMs = 2000} = {}) {
@@ -172,6 +172,28 @@ sleep() {
 }
 
 const linux = {skip:process.platform !== 'linux'};
+test('descendant proc reads tolerate exit races without hiding live states or other read failures', async t => {
+  const originalRead = fs.readFileSync;
+  let readStat;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => file === '/proc/123/stat' ? readStat() : originalRead(file, ...args));
+  for (const code of ['ENOENT', 'ESRCH']) {
+    let reads = 0;
+    readStat = () => {
+      reads++;
+      if (reads <= 2) return '123 (fixture descendant) ' + (reads === 1 ? 'S' : 'R') + ' 1';
+      throw Object.assign(new Error('Fixture descendant exited during proc read'), {code});
+    };
+    await waitForDescendant(123);
+    assert.equal(reads, 3, code + ' is terminal only after the observed live states');
+    assert.equal(descendantState(123), undefined, 'a vanished process cannot satisfy the sibling-alive assertion');
+  }
+  for (const code of ['EACCES', 'EIO']) {
+    const failure = Object.assign(new Error('Cannot verify fixture descendant'), {code});
+    readStat = () => { throw failure; };
+    await assert.rejects(waitForDescendant(123), error => error === failure);
+  }
+});
+
 test('descendant exit verification waits through live states but fails if the process stays alive', async () => {
   for (const terminal of ['Z', undefined]) {
     const states = ['S', 'R', terminal]; let reads = 0;
