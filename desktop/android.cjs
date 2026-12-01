@@ -60,6 +60,17 @@ function managedStartupWindow(output, expectedPackage) {
     if(!managedLaunchers.has(pkg)&&!['android','com.android.systemui'].includes(pkg))
       return {kind:'attention',key:JSON.stringify([focus[0],component])};
   }
+  // This native promo uses APPLICATION instead of BASE_APPLICATION. Its exact
+  // window grants only a provisional state; the hierarchy must prove Close below.
+  const promo=normalizedComponent('com.bumble.app/.ui.promocard.PromoCardActivity');
+  const focused=/^Window\{[a-f\d]+ u0 ([^\s}]+)\}$/i.exec(window[1]);
+  const owners=[...block.matchAll(/\bmOwnerUid=(\d+)/g)],attrs=block.split('\n').filter(line=>line.startsWith('mAttrs='));
+  const requested=[...block.matchAll(/^Requested w=(\d+) h=(\d+)(?:\s|$)/gm)];
+  if(visible&&expectedPackage==='com.bumble.app'&&component===promo&&normalizedComponent(focused?.[1])===promo&&
+     one(/\bpackage=(\S+)/g,'com.bumble.app')&&one(/\bty=([A-Z_]+)/g,'APPLICATION')&&one(/\bappop=(\S+)/g,'NONE')&&
+     owners.length===1&&Number(owners[0][1])>=10000&&Number(owners[0][1])<20000&&attrs.length===1&&requested.length===1&&
+     requested[0].slice(1).every(value=>Number(value)>0&&Number(value)<=16384))
+    return {kind:'bumble-promo',key:JSON.stringify([focus[0],component,owners[0][1],attrs[0],...requested[0].slice(1)])};
   const systemError=visible&&one(/\bmOwnerUid=(\d+)/g,'1000')&&one(/\bpackage=(\S+)/g,'android')&&
     one(/\bty=([A-Z_]+)/g,'SYSTEM_ALERT')&&/^\s*pfl=.*\bSYSTEM_ERROR\b/m.test(block);
   if(systemError&&expectedPackage==='co.hinge.app'&&component===normalizedComponent('co.hinge.app/.ui.AppActivity')&&
@@ -223,7 +234,7 @@ class Android {
     const before=managedStartupWindow(await run(['dumpsys','window']),expectedPackage);
     if(!before)return unavailable;
     let systemUi=null,hingeAnr=null;
-    if(['system-ui','hinge-app'].includes(before.kind)){
+    if(['system-ui','hinge-app','bumble-promo'].includes(before.kind)){
       const dimensions=await this._dimensions(serial);check();
       const dumpPath='/data/local/tmp/spicyswipe-'+randomUUID()+'.xml';
       try{
@@ -231,10 +242,20 @@ class Android {
         if(/error|exception|could not|failed/i.test(status))return unavailable;
         const xml=await run(['cat',dumpPath]);
         if(!xml.trim().startsWith('<')||Buffer.byteLength(xml)>1024*1024)return unavailable;
-        const parser=require('./managed-phone.cjs');
-        if(before.kind==='hinge-app')hingeAnr=parser.knownHingeAnrWait(xml);
-        else systemUi=parser.knownSystemUiWait(xml);
-        const b=(hingeAnr||systemUi)?.wait;
+        let b;
+        if(before.kind==='bumble-promo'){
+          const screen=require('./mobile-screen.cjs').readScreen(xml,{platform:'bumble',foreground:expectedPackage});
+          const controls=Object.entries(screen.controls||{}).filter(([,value])=>value);
+          if(screen.kind!=='promoOffer'||controls.length!==1||controls[0][0]!=='dismiss'||controls[0][1].label!=='Close'||
+             screen.identity!==null||screen.name!==''||screen.profileDiscriminator!==null||screen.photos?.length||screen.prompts?.length||
+             screen.composerText||screen.bumbleWheelPoint||screen.bumbleWheelKey||screen.bumblePhotoViewerKey)return unavailable;
+          b=controls[0][1].bounds;
+        }else{
+          const parser=require('./managed-phone.cjs');
+          if(before.kind==='hinge-app')hingeAnr=parser.knownHingeAnrWait(xml);
+          else systemUi=parser.knownSystemUiWait(xml);
+          b=(hingeAnr||systemUi)?.wait;
+        }
         if(!b||!['x','y','width','height'].every(k=>Number.isInteger(b[k]))||b.x<0||b.y<0||b.width<=0||b.height<=0||
            b.x+b.width>dimensions.width||b.y+b.height>dimensions.height)return unavailable;
       }finally{
@@ -244,7 +265,7 @@ class Android {
     await owner.boot();check();
     const after=managedStartupWindow(await run(['dumpsys','window']),expectedPackage);
     if(!after||after.kind!==before.kind||after.key!==before.key)return unavailable;
-    return {ready:before.kind==='ready',systemUi,...(hingeAnr?{hingeAnr}:{}),...(before.kind==='attention'?{attention:true}:{})};
+    return {ready:['ready','bumble-promo'].includes(before.kind),systemUi,...(hingeAnr?{hingeAnr}:{}),...(before.kind==='attention'?{attention:true}:{})};
   }
 
   async waitForManagedSystemUi(binding, expectedPackage, expectedKey, valid, reserve) {

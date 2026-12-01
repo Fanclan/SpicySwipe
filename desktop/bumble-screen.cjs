@@ -369,7 +369,7 @@ function composeReminderDismiss(nodes,visible,kind,{bounds,fullyVisible,label,co
  }
  if(root.parent?.tag!=='hierarchy')return null;
  for(let n=sheet.parent;n?.tag==='node';n=n.parent)if(!sameBox(n,root))return null;
- const parts=children(sheet);let heading,body,cta,scroll,content,illustrations,photo,badge,benefits;
+ const parts=children(sheet);let heading,body,cta,scroll,content,illustrations,photo,badge,benefits,singleBenefit=false;
  if(kind==='matches'){
   if(![6,7].includes(parts.length)||parts[0]!==dismiss)return null;
   illustrations=parts.slice(1,-3);[heading,body,cta]=parts.slice(-3);
@@ -386,13 +386,15 @@ function composeReminderDismiss(nodes,visible,kind,{bounds,fullyVisible,label,co
   content=parts[1];known.add(content);const contents=children(content);[scroll,cta]=contents;
   if(contents.length!==2||!is(scroll,'android.widget.ScrollView'))return null;
   known.add(scroll);const rows=children(scroll);[photo,badge,heading]=rows;
-  if(![7,9].includes(rows.length)||!is(photo,'android.widget.ImageView')||photo.a['content-desc']!=='Your profile photo'||photo.a.text||!leaf(photo)||
+  if(![5,7,9].includes(rows.length)||!is(photo,'android.widget.ImageView')||photo.a['content-desc']!=='Your profile photo'||photo.a.text||!leaf(photo)||
      !decoration(badge,'White sparkles on titanium background',true)||!text(heading,'You’re shining with Premium+'))return null;
-  known.add(photo);labels.add(photo);benefits=[];
+  known.add(photo);labels.add(photo);benefits=[];singleBenefit=rows.length===5;
   for(let i=3;i<rows.length;i+=2)benefits.push([rows[i],rows[i+1]]);
   let previous=-1;
   if(!benefits.every(([icon,copy])=>{
-   const order=premiumBenefitOrder.get(copy.a.text);
+   // The short native notice fits without scrolling. Its passive likes count
+   // accepts only 1..999999 with the matching singular/plural app wording.
+   const order=singleBenefit?(/^(?:1 person has|(?:[2-9]|[1-9]\d{1,5}) people have) liked you$/.test(copy.a.text)?0:undefined):premiumBenefitOrder.get(copy.a.text);
    if(order===undefined||order<=previous||!decoration(icon,'',true)||!text(copy,copy.a.text))return false;
    previous=order;return true;
   }))return null;
@@ -405,7 +407,7 @@ function composeReminderDismiss(nodes,visible,kind,{bounds,fullyVisible,label,co
  for(const n of visible){
   if(!known.has(n)||n.a.package!=='com.bumble.app'||n.a.enabled!=='true'||!n.enabled||!bounds(n)||(!expanded.has(n)&&!fullyVisible(n))||
      (label(n)&&!labels.has(n))||n.a.clickable!==(clicks.has(n)?'true':'false')||n.a.focusable!==(clicks.has(n)?'true':'false')||
-     n.a.scrollable!==(n===scroll?'true':'false')||n.a.hint||
+     n.a.scrollable!==(n===scroll&&!singleBenefit?'true':'false')||n.a.hint||
      ['focused','selected','checked','checkable','password','long-clickable','context-clickable','editable'].some(k=>n.a[k]==='true')||
      (n.a['resource-id']||'')!==(n===contentRoot?'android:id/content':''))return null;
  }
