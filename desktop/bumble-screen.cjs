@@ -508,11 +508,11 @@ function matchNoticeDismiss(visible,sheet,{bounds,fullyVisible,label,control}){
  const passiveSuggestion=visible.filter(n=>within(n,roles.match_single_best_shot));
  if(!passiveSuggestion.some(n=>n.a.class==='android.widget.TextView'&&n.a.text))return null;
  for(const n of menu){
-  if(n.a['resource-id']||!['b.gjf','android.view.View','android.widget.Button'].includes(n.a.class))return null;
+  if(n.a['resource-id']||!['b.gjf','b.fwf','android.view.View','android.widget.Button'].includes(n.a.class))return null;
   known.add(n);
  }
  for(const n of passiveSuggestion){
-  if(n.a['resource-id']||!['b.gjf','android.view.View','android.widget.TextView'].includes(n.a.class))return null;
+  if(n.a['resource-id']||!['b.gjf','b.fwf','android.view.View','android.widget.TextView'].includes(n.a.class))return null;
   if(n.a.class==='android.widget.TextView'&&n.a.text&&!n.a['content-desc'])labels.add(n);
   known.add(n);
  }
