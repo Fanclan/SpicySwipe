@@ -245,6 +245,11 @@ const optionalPromoCopies=[{
  heading:'Adding a bio leads to better conversations',subtitle:'Add a few lines about who you are right now.',
  benefit1:'For example: what you’re into, where you are in life, and what you’re looking for',
  benefit2:'Men with bios see 73% better chats and exchange 2x more messages',primary:'Add a bio'
+},{
+ heading:'Give people more to connect with',
+ benefit1:'Refresh your photos, prompts, and bio on your profile and give people something to react to.',
+ benefit2:'Went on a cool trip recently? Just finished a great book or found a new hidden gem restaurant?',
+ benefit3:'Show it off — profiles refreshed monthly get 1.8x more chats.',primary:'Refresh now'
 }];
 // These optional native promotions have two separate choices. Only the explicitly
 // labelled lower Dismiss choice is exposed; primary CTAs and sheet chrome are not.
@@ -275,14 +280,16 @@ function optionalPromoDismiss(nodes,visible,copy,{bounds,fullyVisible,label,cont
  const [backdrop,outer]=children(overlay),sheet=children(outer)[0];
  if(!description(backdrop,'Close sheet')||!accept(outer,'android.view.View',1)||!accept(sheet,'android.view.View',3))return null;
  const [nav,scroll,actions]=children(sheet),[navLabel,close]=children(nav),[closeLabel,closeDecoration,closeButton]=children(close);
+ const benefitCopies=[copy.benefit1,copy.benefit2,...(copy.benefit3?[copy.benefit3]:[])];
  if(!accept(nav,'android.view.View',2)||!description(navLabel,'Navigation Bar')||!accept(close,'android.view.View',3)||
     !description(closeLabel,'Close')||!accept(closeDecoration,'android.view.View',1)||
     !accept(children(closeDecoration)[0],'android.view.View',0)||!accept(closeButton,'android.widget.Button',0)||
-    !accept(scroll,'android.widget.ScrollView',7)||!accept(actions,'android.view.View',2))return null;
- const [badge,heading,subtitle,icon1,benefit1,icon2,benefit2]=children(scroll);
- if(![badge,icon1,icon2].every(n=>accept(n,'android.view.View',0))||
-    !text(heading,copy.heading)||!text(subtitle,copy.subtitle)||
-    !text(benefit1,copy.benefit1)||!text(benefit2,copy.benefit2))return null;
+    !accept(scroll,'android.widget.ScrollView',2+(copy.subtitle?1:0)+2*benefitCopies.length)||!accept(actions,'android.view.View',2))return null;
+ const [badge,heading,...body]=children(scroll),subtitle=copy.subtitle?body.shift():null;
+ const benefits=benefitCopies.map((caption,i)=>[body[2*i],body[2*i+1],caption]);
+ if(!accept(badge,'android.view.View',0)||!text(heading,copy.heading)||
+    (subtitle&&!text(subtitle,copy.subtitle))||
+    benefits.some(([icon,detail,caption])=>!accept(icon,'android.view.View',0)||!text(detail,caption)))return null;
  const [verify,dismiss]=children(actions),choiceLabels=[];
  for(const [choice,caption]of [[verify,copy.primary],[dismiss,'Dismiss']]){
   const [name,background,glyph,button]=children(choice);
@@ -302,7 +309,7 @@ function optionalPromoDismiss(nodes,visible,copy,{bounds,fullyVisible,label,cont
  const b=bounds,same=(a,c)=>a.a.bounds===c.a.bounds,square=a=>a.width===a.height;
  const middle=(a,c)=>Math.abs(a.x+a.width/2-c.x-c.width/2)<=1;
  const display=b(root),frame=b(sheet),shade=b(backdrop),bar=b(nav),x=b(close),closeIcon=b(closeLabel),closeGlyph=b(children(closeDecoration)[0]);
- const viewport=b(scroll),area=b(actions),first=b(verify),last=b(dismiss),art=b(badge),title=b(heading),sub=b(subtitle);
+ const viewport=b(scroll),area=b(actions),first=b(verify),last=b(dismiss),art=b(badge),title=b(heading),sub=subtitle?b(subtitle):null;
  if(ancestors.some(n=>!same(n,root))||!same(outer,sheet)||frame.x!==display.x||frame.width!==display.width||
     frame.y<=display.y||frame.y+frame.height!==display.y+display.height||shade.x!==display.x||shade.y!==display.y||
     shade.width!==display.width||shade.y+shade.height!==frame.y||!same(nav,navLabel)||!same(close,closeDecoration)||
@@ -310,17 +317,17 @@ function optionalPromoDismiss(nodes,visible,copy,{bounds,fullyVisible,label,cont
     closeIcon.y+closeIcon.height/2!==x.y+x.height/2||closeGlyph.y+closeGlyph.height/2!==x.y+x.height/2||
     closeIcon.width>=x.width||closeGlyph.width>=closeIcon.width||x.x+x.width!==bar.x+bar.width||
     viewport.x!==frame.x||viewport.width!==frame.width||viewport.y<bar.y+bar.height||viewport.y+viewport.height>=area.y||
-    !square(art)||art.y!==viewport.y||art.y+art.height>=title.y||title.y+title.height>=sub.y||
+    !square(art)||art.y!==viewport.y||art.y+art.height>=title.y||title.y+title.height>=(sub||b(benefits[0][1])).y||
     area.x<=frame.x||area.x+area.width>=frame.x+frame.width||!middle(area,frame)||
     first.x!==area.x||last.x!==area.x||first.width!==area.width||last.width!==area.width||first.height!==last.height||
     first.y!==area.y||first.y+first.height>=last.y||last.y+last.height!==area.y+area.height||area.y+area.height>=frame.y+frame.height||
-    art.x!==area.x||title.x!==area.x||sub.x!==area.x||title.x+title.width!==area.x+area.width)return null;
+    art.x!==area.x||title.x!==area.x||(sub&&sub.x!==area.x)||title.x+title.width!==area.x+area.width)return null;
  for(const choice of [verify,dismiss]){
   const glyph=b(children(choice)[2]),box=b(choice);
   if(!middle(glyph,box)||glyph.y!==box.y||glyph.height!==box.height||glyph.width>=box.width)return null;
  }
- let bottom=sub.y+sub.height;
- for(const [icon,copy]of [[icon1,benefit1],[icon2,benefit2]]){
+ let bottom=(sub||title).y+(sub||title).height;
+ for(const [icon,copy]of benefits){
   const mark=b(icon),detail=b(copy);
   if(!square(mark)||detail.y<bottom||mark.y<detail.y||mark.y+mark.height>detail.y+detail.height||
      mark.x<area.x||mark.x+mark.width>=detail.x||detail.x+detail.width!==area.x+area.width)return null;
@@ -533,7 +540,7 @@ module.exports=function readBumble(xml,options,h){
   if(key)result.bumblePhotoViewerKey=key;
   return block(key?'Close the Bumble photo viewer to return to People.':'The Bumble photo viewer could not be verified.');
  }
- const optionalPromos=optionalPromoCopies.filter(copy=>[copy.heading,copy.subtitle].some(s=>find(s).length));
+ const optionalPromos=optionalPromoCopies.filter(copy=>[copy.heading,copy.subtitle].some(s=>s&&find(s).length));
  if(optionalPromos.length){
   const dismiss=optionalPromos.length===1&&optionalPromoDismiss(nodes,visible,optionalPromos[0],h);
   if(!dismiss)return block('The optional Bumble promotion or its Dismiss control could not be verified.');
