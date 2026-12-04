@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const hinge = 'SpicySwipe_Phone_API_36';
@@ -59,6 +59,10 @@ async function waitForDescendant(pid, {readState = descendantState, timeoutMs = 
 function fixture(t, scenario) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-supervisor-'));
   const sdk = path.join(home, 'android-runtime/sdk');
+  if (scenario === 'city-inherited') {
+    const pipes = spawnSync('mkfifo', [path.join(home, 'sibling-release'), path.join(home, 'sibling-ready')], {encoding:'utf8'});
+    assert.equal(pipes.status, 0, pipes.stderr);
+  }
   function write(name, source) {
     const file = path.join(home, name);
     fs.mkdirSync(path.dirname(file), {recursive:true});
@@ -73,8 +77,16 @@ if [ "$SCENARIO" != failed ] && [ ! -e "$HOME/restarted" ]; then echo 1; fi
 `);
   write('android-runtime/sdk/emulator/emulator', `#!/bin/sh
 if [ "$1" = -accel-check ]; then exit 0; fi
+if [ "$SCENARIO" = city-inherited ] && [ "$1" = '@${hinge}' ]; then
+  # Deterministically keep PID publication behind the helper's readiness barrier.
+  read -r release < "$HOME/sibling-release" || exit 97
+  [ "$release" = release ] || exit 97
+fi
 printf '%s\\n' "$@" > "$HOME/args-\${1#@}"
 printf '%s\\n' "$$" > "$HOME/guest-\${1#@}-pid"
+if [ "$SCENARIO" = city-inherited ] && [ "$1" = '@${hinge}' ]; then
+  printf '%s\\n' "$$" > "$HOME/sibling-ready"
+fi
 if [ "$1" = '@${bumble}' ] || [ "$SCENARIO" = shutdown ] || [ "$SCENARIO" = city-shutdown ] || [ "$SCENARIO" = city-inherited ]; then exec /bin/sleep 60; fi
 if [ -e "$HOME/started" ]; then
   if [ "$SCENARIO" = city ]; then
@@ -116,6 +128,14 @@ fi
 function /opt/electron/electron() {
   [[ $1 == */managed-city-location.cjs && $2 == "$HINGE" ]] || return 0
   if [[ $SCENARIO == city-inherited ]]; then
+    # The guest and helper launch independently. Prove the exact sibling has
+    # published its PID and is alive before exercising the inherited handler.
+    printf 'release\\n' > "$HOME/sibling-release" || return 97
+    local sibling_pid
+    read -r sibling_pid < "$HOME/sibling-ready" || return 97
+    [[ $sibling_pid == "$guest" && $(cat "$HOME/guest-$HINGE-pid") == "$guest" ]] || return 97
+    kill -0 "$sibling_pid" 2>/dev/null || return 97
+    echo 'sibling ready before inherited cleanup'
     # Restore the captured handler to deterministically enter the short fork
     # window before Bash resets inherited traps. All PIDs are fixture children.
     builtin trap 'echo "inherited cleanup exited"' EXIT
@@ -285,6 +305,7 @@ test('Coolify shutdown stops the active city watcher and never launches a replac
 test('a helper receiving an inherited city cleanup trap cannot kill its sibling emulator', linux, async t => {
   const f = fixture(t, 'city-inherited');
   await f.until('inherited cleanup exited');
+  assert.match(f.output(), /sibling ready before inherited cleanup[\s\S]*inherited cleanup exited/);
   const guest = f.guestPid(hinge);
   // A signal can be acknowledged before /proc reflects the sibling's exit.
   await delay(50);

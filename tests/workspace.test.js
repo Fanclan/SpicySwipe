@@ -158,8 +158,8 @@ function handed(stage='held',session={},details={}){
  return {connected:true,context:{page:'/app/recs'},session:{status:'held',count:250,limit:1000,endsAt:null,runId:heldId,...session},
   tinderHandoff:{stage,source,minimumOnly:false,rendererSession:{status:'idle',phase:'idle',runId:null,count:0,endsAt:null},...details}};
 }
-async function heldWorkspace(t){
- const x=await setup(t,{web:true});const snap=handed();x.setPage(async()=>snap);
+async function heldWorkspace(t,options={}){
+ const x=await setup(t,{web:true,...options});const snap=handed();x.setPage(async()=>snap);
  x.app.navigate('swiping');await tick();x.updatePage(snap);return x;
 }
 test('held Tinder exposes its original count, remaining Likes, uncertain delivery and no deadline',async t=>{
@@ -233,13 +233,17 @@ test('a pending recovery cannot be submitted again while a fresh status still re
  assert.equal(x.root.querySelector('[data-action="reviewHeld"]').hidden,true);
 });
 test('a terminal Tinder session must be archived explicitly before a separate session can start',async t=>{
- const x=await heldWorkspace(t),q=s=>x.root.querySelector(s);
+ const x=await heldWorkspace(t,{controlledPagePoll:true}),q=s=>x.root.querySelector(s);
  const final=handed('complete',{status:'complete',phase:'complete',count:1000,completionReason:'limit'});
  const archived={connected:true,context:{},session:{status:'idle',count:0,limit:30},tinderHandoffArchived:{source:final.tinderHandoff.source,count:1000,status:'complete'}};
- x.setPage(async action=>action==='archiveHeld'?archived:final);x.updatePage(final);
+ let current=final;
+ x.setPage(async action=>{if(action==='archiveHeld')current=archived;return current});x.updatePage(final);
  assert.equal(q('[data-action="start"]').disabled,true);
  await x.click('[data-action="reviewArchive"]');assert.ok(!x.pageActions.includes('archiveHeld'));await x.click('[data-action="dismiss"]');
+ await x.pollPage();assert.equal(q('[data-action="start"]').disabled,true);assert.ok(!x.pageActions.includes('archiveHeld'));
  await x.click('[data-action="reviewArchive"]');await x.click('[data-action="confirmArchive"]');
+ // The host persists the archive, so a later passive poll must return it too.
+ await x.pollPage();
  const archive=x.pageCalls.filter(c=>c.action==='archiveHeld');assert.equal(archive.length,1);
  assert.deepEqual(JSON.parse(JSON.stringify(archive[0].data)),{sourceRunId:heldId,finalCount:1000});
  assert.equal(x.pageActions.includes('start'),false);assert.equal(q('[data-action="start"]').disabled,false);
