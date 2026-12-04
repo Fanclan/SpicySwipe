@@ -790,7 +790,15 @@ function readScreen(xml, { platform = 'hinge', foreground, photoIdentity, commen
  if(find(errorTitle).length||find(errorBody).length||find('Try again').length){
   const required=[errorTitle,errorBody,'Try again'];
   const expected=new Set([...required,...discoverTabNames]);
-  if(required.some(text=>find(text).length!==1)||visible.some(n=>(label(n)&&!expected.has(label(n)))||/EditText/.test(n.a.class||'')))return block('The Discover retry screen is not verified.');
+  // Unread counts replace only an inert label in its own native navigation tab.
+  // The complete Retry form and row still have to pass their independent checks.
+  const badges=[['Likes You',likesLikeCount,2],['Matches',matchesMessageCount,3]]
+   .map(([name,pattern,index])=>({name,index,nodes:visible.filter(n=>pattern.test(label(n)))}));
+  const passiveBadge=n=>n.a.class==='android.view.View'&&n.enabled&&fullyVisible(n)&&n.a.clickable==='false'&&
+   n.a['content-desc']===label(n)&&!clean(n.a.text)&&!visible.some(child=>child.parent===n)&&
+   !['focusable','focused','long-clickable','scrollable','checkable','checked','selected','password','editable','context-clickable'].some(key=>n.a[key]==='true');
+  if(badges.some(b=>b.nodes.length>1||(b.nodes.length&&find(b.name).length)||b.nodes.some(n=>!passiveBadge(n)))||
+   required.some(text=>find(text).length!==1)||visible.some(n=>(label(n)&&!expected.has(label(n))&&!badges.some(b=>b.nodes.includes(n)))||/EditText/.test(n.a.class||'')))return block('The Discover retry screen is not verified.');
   const title=find(errorTitle)[0],body=find(errorBody)[0],retry=find('Try again')[0],button=retry.parent,sheet=button?.parent;
   const inertText=n=>n.a.class==='android.widget.TextView'&&n.a.clickable==='false'&&n.enabled&&fullyVisible(n);
   if(![title,body,retry].every(inertText)||sheet?.a.class!=='android.widget.ScrollView'||title.parent?.parent!==sheet||body.parent!==sheet||button.a.class!=='android.view.View'||button.a.clickable!=='true'||!button.enabled||!fullyVisible(button))return block('The native Discover retry control is unavailable.');
@@ -799,8 +807,10 @@ function readScreen(xml, { platform = 'hinge', foreground, photoIdentity, commen
   if(children.length!==2||native.length!==1||native[0].a.clickable!=='false'||label(native[0])||!native[0].enabled||!fullyVisible(native[0])||!nativeBox||nativeBox.x!==b.x||nativeBox.y!==b.y||nativeBox.width!==b.width||Math.abs(nativeBox.height-b.height)>1||t.y+t.height>bodyBox.y||bodyBox.y+bodyBox.height>b.y)return block('The native Discover retry bounds are not verified.');
   const discover=find('Discover'),headers=discover.filter(n=>n.a.class==='android.widget.TextView'),tabs=discover.filter(n=>n.a.class==='android.view.View');
   if(discover.length!==2||headers.length!==1||tabs.length!==1||!inertText(headers[0])||bounds(headers[0]).y+bounds(headers[0]).height>s.y)return block('The Discover retry header is not verified.');
-  const tabRow=discoverNavigation(find,s.y+s.height);
-  if(!tabRow)return block('The Discover retry navigation is not verified.');
+  const tabRow=discoverNavigation(text=>{
+   const badge=badges.find(b=>b.name===text)?.nodes[0];return find(badge?label(badge):text);
+  },s.y+s.height);
+  if(!tabRow||badges.some(b=>b.nodes.some(n=>n.parent!==tabRow[b.index])))return block('The Discover retry navigation is not verified.');
   const clicks=new Set([button,...tabRow.slice(1)]);
   if(visible.some(n=>(n.a.clickable==='true'&&!clicks.has(n))||(/Button$/.test(n.a.class||'')&&n!==native[0])))return block('An unfamiliar control covers the Discover retry screen.');
   const action=control(button,true);if(!action)return block('The Discover retry target is unavailable.');

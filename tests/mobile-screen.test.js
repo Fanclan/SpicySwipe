@@ -815,7 +815,7 @@ test('blank Discover loading recognizes Likes You and Matches badges without dec
   assert.notEqual(xml,base);assert.equal(s.kind,'feedLoading');assert.equal(s.identity,null);assert.equal(s.name,'');
   assert.deepEqual(s.photos,[]);assert.deepEqual(s.prompts,[]);assert.ok(Object.values(s.controls).every(value=>value===null));
  }
- assert.equal(read(feedError.replace('content-desc="Likes You"','content-desc="Likes You, 1 new like"')).kind,'blocked');
+ assert.equal(read(feedError.replace('content-desc="Likes You"','content-desc="Likes You, 1 new like"')).kind,'feedError');
 });
 test('loading Likes You badges retain native ownership and inert leaf requirements',()=>{
  const xml=wrappedLoadingXml.replace('content-desc="Likes You"','content-desc="Likes You, 1 new like"');
@@ -866,7 +866,7 @@ test('blank Discover with a message count in the ordinary fourth native tab rema
   }
  }
  assert.notEqual(read(badgedDiscover).screenKey,read(badgedDiscover.replace('1 new message','2 new messages')).screenKey);
- assert.equal(read(feedError.replace('content-desc="Matches"','content-desc="Matches, 1 new message"')).kind,'blocked');
+ assert.equal(read(feedError.replace('content-desc="Matches"','content-desc="Matches, 1 new message"')).kind,'feedError');
 });
 test('badged blank Discover requires the original tab owner, passive label, ordinary navigation and unobstructed screen',()=>{
  const badge=badgedDiscover.split('\n').find(line=>line.includes('content-desc="Matches, 1 new message"'));
