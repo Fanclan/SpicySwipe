@@ -128,7 +128,8 @@
     return first(selectors,unique);
   }
   // The cardsContainer/cards wrappers include queued profiles, not just the person on top.
-  const currentCard=(unique=false)=>first(['[data-keyboard-gamepad="true"][aria-hidden="false"]','[data-testid="recs-card"]','[class*="recs-card"]','[class*="gamepad-card"]'],unique);
+  const cardSelectors=['[data-keyboard-gamepad="true"][aria-hidden="false"]','[data-testid="recs-card"]','[class*="recs-card"]','[class*="gamepad-card"]'];
+  const currentCard=(unique=false)=>first(cardSelectors,unique);
   function cardIdentity(card){
     const id=card.getAttribute('data-user-id')||card.getAttribute('data-profile-id');
     if(id)return {key:JSON.stringify(['id',id]),canRebind:true};
@@ -137,6 +138,29 @@
     const age=text('[itemprop="age"],[data-testid="profile-age"]');
     // Bios, badges, photo URLs and captions change during review and cannot identify a person.
     return name?{key:JSON.stringify(['profile',name,age]),canRebind:Boolean(age)}:null;
+  }
+  function cardDiagnostics(){
+    // Explicit operator readback only: no photos, biographies, composers or HTML.
+    const all=[...document.querySelectorAll('[data-keyboard-gamepad="true"],'+cardSelectors.join(','))];
+    const cards=all.slice(0,12),index=card=>{const i=cards.indexOf(card);return i<0?null:i};
+    const fields=(card,selectors,limit)=>selectors.flatMap(selector=>{
+      const el=card.querySelector(selector);
+      return el?[{selector,text:el.textContent.replace(/\s+/g,' ').trim().slice(0,limit)}]:[];
+    });
+    return {candidateCount:all.length,truncated:all.length>cards.length,
+      selectedCandidate:index(currentCard()),uniqueSelectedCandidate:index(currentCard(true)),
+      candidates:cards.map(card=>{
+        const identity=cardIdentity(card),style=getComputedStyle(card);
+        const attr=name=>card.getAttribute(name)?.slice(0,120)??null;
+        return {tag:card.tagName.toLowerCase(),matchingSelectors:cardSelectors.filter(selector=>card.matches(selector)),
+          testId:attr('data-testid'),keyboardGamepad:attr('data-keyboard-gamepad'),ariaHidden:attr('aria-hidden'),
+          userId:attr('data-user-id'),profileId:attr('data-profile-id'),inert:card.hasAttribute('inert'),disabled:Boolean(card.disabled),
+          hiddenAncestor:Boolean(card.closest('#spicyswipe-root,[inert],[hidden],[aria-hidden="true"]')),
+          rectCount:Math.min(card.getClientRects().length,100),visibility:style.visibility.slice(0,32),display:style.display.slice(0,32),
+          names:fields(card,['[itemprop="name"]','[data-testid="profile-name"]','h1','h2','h3'],80),
+          ages:fields(card,['[itemprop="age"]','[data-testid="profile-age"]'],16),
+          identityKind:identity?JSON.parse(identity.key)[0]:null,canRebind:Boolean(identity?.canRebind)};
+      })};
   }
   function differsFromLastCard(key){
     if(key===lastCard)return false;
@@ -392,6 +416,7 @@
   async function request(action,data={}){
     if(action==='context'){
       const result=snapshot();
+      if(data?.diagnostics===true)result.diagnostics=cardDiagnostics();
       if(data&&Object.hasOwn(data,'budgetGuard')){
         try{requireConsent();requireStartBudget(data);result.guardedStartReady=true}
         catch{result.guardedStartReady=false}

@@ -36,8 +36,9 @@ function photoViewer(nodes,visible,{bounds,fullyVisible,hash}){
  }
  return hash(['bumble-photo-viewer',nodes.map(n=>[n.a.class,n.a['resource-id']||'',bounds(n)])]);
 }
+// This passive count varies independently of the reminder's Close control.
+const premiumChatReminder=/^You have (?:1 chat|(?:[2-9]|[1-9]\d{1,5}) chats) expiring soon\. Go take a look!(?![\s\S])/;
 const premiumBenefitOrder=new Map([
- ['You have 1 chat expiring soon. Go take a look!',0],
  ['Don’t forget to use your 2 Spotlights',1],['You have 2 new Spotlights to use',1],
  ['Don’t forget to use your 2 Compliments',2],['You have 2 new Compliments to use',2]
 ]);
@@ -394,7 +395,8 @@ function composeReminderDismiss(nodes,visible,kind,{bounds,fullyVisible,label,co
   if(!benefits.every(([icon,copy])=>{
    // The short native notice fits without scrolling. Its passive likes count
    // accepts only 1..999999 with the matching singular/plural app wording.
-   const order=singleBenefit?(/^(?:1 person has|(?:[2-9]|[1-9]\d{1,5}) people have) liked you$/.test(copy.a.text)?0:undefined):premiumBenefitOrder.get(copy.a.text);
+   const order=singleBenefit?(/^(?:1 person has|(?:[2-9]|[1-9]\d{1,5}) people have) liked you$/.test(copy.a.text)?0:undefined):
+    premiumChatReminder.test(copy.a.text)?0:premiumBenefitOrder.get(copy.a.text);
    if(order===undefined||order<=previous||!decoration(icon,'',true)||!text(copy,copy.a.text))return false;
    previous=order;return true;
   }))return null;

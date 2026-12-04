@@ -1222,9 +1222,14 @@ class MobileController{
   const stalledLike=this.platform==='hinge'&&current.kind==='like'&&current.name===original.name&&current.composerTextVerified===true&&!current.composerText?.trim();
   // A video endpoint can have neither identity nor any safe scrolling route.
   // Native Discover chrome grants navigation only; it never proves a new person.
+  // A passive text point is not a wheel route without two motion landmarks.
+  // Only the parser's explicit null frame means insufficient evidence; missing
+  // or malformed frame/point metadata still cannot authorize this fallback.
+  const noWheelRoute=card=>!card.reviewWheelPoint||(card.reviewScrollFrame===null&&
+   ['x','y'].every(key=>Number.isInteger(card.reviewWheelPoint[key])&&card.reviewWheelPoint[key]>=24&&card.reviewWheelPoint[key]<=16360));
   const routeLess=card=>card.kind==='profile'&&card.name&&card.name!==original.name&&!card.identity&&
    /^[a-f0-9]{64}$/.test(card.recoveryChromeKey)&&!card.photos?.length&&!card.prompts?.length&&
-   !card.reviewScrollSurface&&!card.reviewWheelPoint&&!card.recoveryDrag&&
+   !card.reviewScrollSurface&&noWheelRoute(card)&&!card.recoveryDrag&&
    !Object.values(card.controls||{}).some(Boolean)&&!card.composerText?.trim();
   const emptySheet=card=>card.kind==='blocked'&&/^[a-f0-9]{64}$/.test(card.emptySheetKey)&&!card.name&&!card.identity&&
    !card.photos?.length&&!card.prompts?.length&&!Object.values(card.controls||{}).some(Boolean)&&!card.composerText?.trim();
