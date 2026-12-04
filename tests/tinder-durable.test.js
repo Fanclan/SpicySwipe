@@ -231,3 +231,77 @@ test('Tinder diagnostic card metadata is bounded and exposes ambiguity without i
  assert.ok(JSON.stringify(result.diagnostics).length<16000);
  assert.equal(x.clicks(),0);assert.equal(x.store.record,null);
 });
+
+const semanticProfile=(name,age)=>`<article data-testid="recs-card"><span itemprop="name">${name}</span>${age?`<span itemprop="age">${age}</span>`:''}</article><button data-testid="gamepad-like">Like</button>`;
+async function ageLessPending(t,config={}){
+ const file=directory(t),x=await setup(t,file,{html:semanticProfile('Taylor','24'),config});let refreshes=0;
+ x.dom.window.SSClient.refreshEmpty=()=>refreshes++;
+ await x.api.request('start');await step(x);
+ const card=x.dom.window.document.querySelector('article');
+ card.querySelector('[itemprop="name"]').textContent='Morgan';card.querySelector('[itemprop="age"]').remove();
+ if(x.api.snapshot().session.status==='running')await step(x);else await x.api.verifyPending();
+ return {...x,file,card,refreshes:()=>refreshes};
+}
+async function observePending(x){
+ if(x.api.snapshot().session.status==='running'){await step(x);await step(x)}
+ else await x.api.verifyPending();
+ await tick();
+}
+test('an age-less successor triggers bounded pending recovery without changing the original issued action',async t=>{
+ const x=await ageLessPending(t),before=plain(x.store.record.checkpoint),runId=before.session.runId;
+ assert.equal(x.api.snapshot().session.phase,'verifying previous action');assert.equal(x.refreshes(),0);
+ x.advance(299999);await observePending(x);assert.equal(x.refreshes(),0);
+ x.advance(2);await observePending(x);assert.equal(x.refreshes(),1);
+ const saved=x.api.prepareEmptyRefresh(runId);
+ assert.ok(saved,'an unchanged age-less successor can safely reload for better evidence');
+ assert.equal(saved.session.runId,runId);assert.equal(saved.session.count,1);assert.equal(saved.lastCard,before.lastCard);
+ assert.deepEqual(x.store.record.checkpoint.pendingAction,before.pendingAction);
+ assert.equal(x.store.record.checkpoint.verifiedThroughCount,0);assert.equal(x.clicks(),1);
+ const restored=await setup(t,x.file,{html:semanticProfile('Casey','27')});
+ assert.equal(restored.api.snapshot().session.runId,runId);assert.equal(restored.api.snapshot().session.count,1);
+ assert.equal(restored.api.snapshot().verifiedCount,0);assert.equal(restored.api.snapshot().hasPendingAction,true);
+ await restored.api.verifyPending();assert.equal(restored.api.snapshot().hasPendingAction,true);
+ restored.advance(1000);await restored.api.verifyPending();
+ assert.equal(restored.api.snapshot().verifiedCount,1);assert.equal(restored.api.snapshot().hasPendingAction,false);
+ assert.equal(restored.clicks(),0);
+});
+test('an age-less terminal successor preserves the reload cooldown through a new document',async t=>{
+ const x=await ageLessPending(t,{maxSwipes:1});
+ x.advance(300001);await x.api.verifyPending();await tick();assert.equal(x.refreshes(),1);
+ assert.ok(x.api.prepareEmptyRefresh(x.api.snapshot().session.runId));
+ const restored=await setup(t,x.file,{html:semanticProfile('Morgan',''),config:{maxSwipes:1}});let refreshes=0;
+ restored.dom.window.SSClient.refreshEmpty=()=>refreshes++;
+ await restored.api.verifyPending();await tick();assert.equal(refreshes,0);
+ restored.advance(600001);await restored.api.verifyPending();await tick();assert.equal(refreshes,1);
+ assert.ok(restored.api.prepareEmptyRefresh(restored.api.snapshot().session.runId));
+ assert.equal(restored.api.snapshot().verifiedCount,0);assert.equal(restored.api.snapshot().session.count,1);
+ assert.equal(restored.api.snapshot().completionVerified,false);assert.equal(restored.clicks(),0);
+});
+test('a pending weak-card reload is cancelled by changed controls, card identity, location or blockers',async t=>{
+ for(const change of ['pause','stop','redraw','identity','new card','draft','modal','location','run']){
+  const x=await ageLessPending(t),d=x.dom.window.document,runId=x.api.snapshot().session.runId;
+  x.advance(300001);await observePending(x);assert.equal(x.refreshes(),1,change);
+  assert.ok(x.api.snapshot().session.nextActionAt-x.dom.window.Date.now()>=1000,change);
+  if(change==='pause'||change==='stop')x.control(change);
+  if(change==='redraw')x.card.replaceWith(x.card.cloneNode(true));
+  if(change==='identity')x.card.insertAdjacentHTML('beforeend','<span itemprop="age">28</span>');
+  if(change==='new card')x.card.querySelector('[itemprop="name"]').textContent='Casey';
+  if(change==='draft')d.body.insertAdjacentHTML('beforeend','<textarea>Unsent draft</textarea>');
+  if(change==='modal')d.body.insertAdjacentHTML('beforeend','<div role="dialog">Needs attention</div>');
+  if(change==='location')x.dom.window.history.pushState({},'', '/app/messages/fixture');
+  assert.equal(x.api.prepareEmptyRefresh(change==='run'?'f'.repeat(32):runId),null,change);
+  assert.equal(x.clicks(),1,change);assert.equal(x.api.snapshot().verifiedCount,0,change);
+  assert.equal(x.api.snapshot().hasPendingAction,true,change);
+ }
+});
+test('weak pending cards remain ineligible for recovery when hidden or ambiguous',async t=>{
+ for(const change of ['hidden','ambiguous']){
+  const x=await ageLessPending(t);
+  if(change==='hidden')x.card.style.visibility='hidden';
+  if(change==='ambiguous')x.card.after(x.card.cloneNode(true));
+  x.advance(300001);await observePending(x);
+  assert.equal(x.api.prepareEmptyRefresh(x.api.snapshot().session.runId),null,change);
+  assert.equal(x.clicks(),1,change);
+  assert.equal(x.api.snapshot().verifiedCount,0,change);assert.equal(x.api.snapshot().hasPendingAction,true,change);
+ }
+});

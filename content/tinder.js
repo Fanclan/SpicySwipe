@@ -253,9 +253,14 @@
     }
     else if(now>=nextFeedRefreshAt){
       nextFeedRefreshAt=now+feedCheckInterval;
-      if(SSClient.refreshEmpty&&(!card||(identity?.canRebind&&identity.key===lastCard))&&refreshableFeed()){
+      // A successor can omit its age indefinitely. Refreshing may expose better
+      // evidence, but never makes that weak identity eligible for input or verification.
+      const weakPending=pendingAction?.stage==='issued'&&card&&identity&&!identity.canRebind&&
+        currentCard(true)===card&&getComputedStyle(card).visibility==='visible';
+      if(SSClient.refreshEmpty&&(!card||(identity?.canRebind&&identity.key===lastCard)||weakPending)&&refreshableFeed()){
         const terminal=session.status==='complete'&&pendingAction?.stage==='issued'&&intent==='running';
-        const request={card,epoch:session.epoch,url:location.href,phase:terminal?'complete':pendingAction?'verifying previous action':phase,terminal,control:checkpointControl};
+        const request={card,key:identity?.key??null,weakPending:Boolean(weakPending),pending:pendingAction,
+          epoch:session.epoch,url:location.href,phase:terminal?'complete':pendingAction?'verifying previous action':phase,terminal,control:checkpointControl};
         pendingFeedRefresh=request;
         const refresh=()=>{
           if(pendingFeedRefresh===request&&session.epoch===request.epoch&&checkpointControl===request.control)
@@ -352,7 +357,9 @@
     if(session.epoch!==request.epoch||checkpointControl!==request.control||
         (!terminal&&(session.status!=='running'||session.timeExpired()||session.nextActionAt-session.now()<1000))||
         session.phase!==request.phase||location.href!==request.url||
-        currentCard()!==request.card||(request.card&&cardIdentity(request.card)?.key!==lastCard)||!refreshableFeed())return null;
+        currentCard()!==request.card||(request.card&&cardIdentity(request.card)?.key!==request.key)||
+        (request.weakPending&&(pendingAction!==request.pending||pendingAction?.stage!=='issued'||
+          currentCard(true)!==request.card||getComputedStyle(request.card).visibility!=='visible'))||!refreshableFeed())return null;
     guardLocation(session.config);
     // The worker is waiting on its next feed check. Capturing here cannot interrupt
     // it if the host drops a stale request or a navigation is canceled.
