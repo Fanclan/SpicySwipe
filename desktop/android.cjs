@@ -211,6 +211,46 @@ class Android {
     return { phase: 'ready', bootId };
   }
 
+  async managedFrameworkProbe(binding, valid, {diagnostics=false}={}) {
+    const {phones}=require('./managed-phone.cjs'),serial=binding?.serial,epoch=this.inputEpoch;
+    if(!Object.values(phones).some(p=>p.serial===serial&&p.avd===binding.avd)||typeof valid!=='function')throw Error('A managed framework binding is required.');
+    const check=()=>this._guard(serial,epoch,valid),run=args=>this._guardedOn(serial,epoch,args,valid);
+    check();const identity=(await run(['emu','avd','name'])).split(/\r?\n/)[0].trim();
+    if(identity!==binding.avd)throw Error('The managed framework AVD changed.');
+    const read=async(...args)=>(await run(['shell',...args])).trim();
+    const bootId=await read('cat','/proc/sys/kernel/random/boot_id');
+    const uptimeMs=Number((await read('cat','/proc/uptime')).split(/\s+/)[0])*1000;
+    const deviceTimeMs=Number(await read('date','+%s'))*1000,zone=await read('date','+%z');
+    const offset=/^([+-])(\d\d)(\d\d)$/.exec(zone),offsetMinutes=offset&&Number(offset[2])<=14&&Number(offset[3])<60?
+      (offset[1]==='-'?-1:1)*(Number(offset[2])*60+Number(offset[3])):null;
+    const systemServer=await read('pidof','system_server'),bootComplete=await read('getprop','sys.boot_completed')==='1';
+    let responsive=false,frameworkFailure=null;
+    try{
+      const window=await read('dumpsys','window');
+      const flags=[...window.matchAll(/^\s*mSafeMode=(?:true|false) mSystemReady=(true|false) mSystemBooted=(true|false)\s*$/gm)];
+      if(flags.length===1){
+        responsive=flags[0][1]==='true'&&flags[0][2]==='true'&&/^[1-9]\d*$/.test(systemServer)&&bootComplete;
+        if(flags[0][1]==='false'||flags[0][2]==='false')frameworkFailure='not-ready';
+      }
+    }catch(error){check();if(!['ANDROID_COMMAND_FAILED','ANDROID_COMMAND_TIMEOUT'].includes(error.code))throw error;}
+    let watchdog;
+    if(diagnostics&&!responsive){try{watchdog=await read('dumpsys','dropbox','--print','system_server_watchdog')}catch(error){check();if(!['ANDROID_COMMAND_FAILED','ANDROID_COMMAND_TIMEOUT'].includes(error.code))throw error;}}
+    const after=await read('cat','/proc/sys/kernel/random/boot_id'),afterPid=await read('pidof','system_server');check();
+    if(after!==bootId)throw Object.assign(Error('Android rebooted during its framework probe.'),{code:'ANDROID_DEVICE_UNAVAILABLE'});
+    if(afterPid!==systemServer)throw Object.assign(Error('Android restarted its framework during the probe.'),{code:'ANDROID_DEVICE_UNAVAILABLE'});
+    return {bootId,systemServer,uptimeMs,deviceTimeMs,offsetMinutes,bootComplete,responsive,frameworkFailure,...(watchdog!==undefined?{watchdog}:{})};
+  }
+
+  async rebootManagedFramework(binding, bootId, valid, reserve) {
+    const {phones}=require('./managed-phone.cjs'),serial=binding?.serial,epoch=this.inputEpoch;
+    if(!Object.values(phones).some(p=>p.serial===serial&&p.avd===binding.avd)||typeof valid!=='function'||typeof reserve!=='function'||
+       !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(bootId||''))throw Error('A current managed reboot reservation is required.');
+    const check=()=>this._guard(serial,epoch,valid),run=args=>this._guardedOn(serial,epoch,args,valid);
+    check();const name=(await run(['emu','avd','name'])).split(/\r?\n/)[0].trim();
+    if(name!==binding.avd||(await run(['shell','cat','/proc/sys/kernel/random/boot_id'])).trim()!==bootId)throw Error('The managed reboot binding changed.');
+    check();reserve();check();await run(['reboot']);check();
+  }
+
   _managedStartupOwner(binding, expectedPackage, valid) {
     const {phones}=require('./managed-phone.cjs');
     const platform=Object.keys(phones).find(key=>phones[key].serial===binding?.serial&&phones[key].avd===binding?.avd);

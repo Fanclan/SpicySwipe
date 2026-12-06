@@ -8,6 +8,7 @@ const Service = require('./service.cjs');
 const Android = require('./android.cjs');
 const MobileController = require('./mobile-controller.cjs');
 const { phones, usesManagedPhone, ManagedPhone, BootRecoveryStore } = require('./managed-phone.cjs');
+const { ManagedFrameworkRecovery } = require('./managed-framework-recovery.cjs');
 const P = require('./policy.cjs');
 const LocationPermission = require('./location-permission.cjs');
 const androidURL = pathToFileURL(path.join(__dirname,'android.html')).href;
@@ -21,7 +22,9 @@ function mobileSession(platform) {
     const readLocationReceipt=managedAndroid&&process.env.SPICYSWIPE_ANDROID_CITY_LOCATION
       ? require('../web/managed-city-location.cjs').readReceipt : undefined;
     const bootRecovery=managedAndroid?new BootRecoveryStore(path.join(app.getPath('userData'),'managed-boot-recovery')):undefined;
-    mobileSessions.set(platform, {device, managed:new ManagedPhone(platform,device,readLocationReceipt,bootRecovery), commands:Promise.resolve(), revision:0});
+    mobileSessions.set(platform, {device, managed:new ManagedPhone(platform,device,readLocationReceipt,bootRecovery),
+      framework:managedAndroid?new ManagedFrameworkRecovery({platform,device,readLocationReceipt,directory:path.join(app.getPath('userData'),'managed-framework-recovery')}):null,
+      commands:Promise.resolve(), revision:0});
   }
   return mobileSessions.get(platform);
 }
@@ -59,7 +62,12 @@ function getMobile(platform=activePlatform){
   const isManagedPhone=binding=>usesManagedPhone(platform,androidPreferences.platforms?.[platform],managedAndroid)
     &&device.serial===phones[platform].serial&&binding?.serial===device.serial&&binding.avd===phones[platform].avd;
   const capturePicture=async()=>nativeImage.createFromDataURL(await device.screenshot());
-  mobileControllers.set(platform,new MobileController({android:device,service,platform,isManagedPhone,recoverDevice:options=>device.recover({...options,supervised:managedAndroid&&device.serial===phones[platform].serial}),checkpointStore:new (require('./mobile-checkpoint.cjs'))(path.join(app.getPath('userData'),'sessions',platform+'.json')),changed:state=>send('mobile:state',state),readEvidence:(screen,signal)=>
+  mobileControllers.set(platform,new MobileController({android:device,service,platform,isManagedPhone,
+   frameworkRecovery:managedAndroid?options=>{
+    if(!isManagedPhone(phones[platform]))return {recovered:false};
+    const state=mobileSession(platform);return state.framework.recover({...options,prepare:current=>state.managed.prepare(current)});
+   }:undefined,
+   recoverDevice:options=>device.recover({...options,supervised:managedAndroid&&device.serial===phones[platform].serial}),checkpointStore:new (require('./mobile-checkpoint.cjs'))(path.join(app.getPath('userData'),'sessions',platform+'.json')),changed:state=>send('mobile:state',state),readEvidence:(screen,signal)=>
    require('./mobile-vision.cjs').captureEvidence(screen,capturePicture,{signal,fromBitmap:(bytes,size)=>nativeImage.createFromBitmap(bytes,size)})}));
   if(webMode)mobileControllers.get(platform).visible=webVisible;
  }
@@ -275,7 +283,7 @@ async function dispatch(action,data={}) {
         'location-invalid':'Check the managed city location setting in Coolify and redeploy.'
       }[stage];
       if(detail)return {ready:false,phase:stage,detail,serial:phones[platform].serial,needsInstall:false};
-      return session.managed.prepare(()=>revision===session.revision&&current()).catch(error=>{
+      return getMobile(platform).prepareManaged(valid=>session.managed.prepare(valid),()=>revision===session.revision&&current()).catch(error=>{
         // ADB can briefly disconnect while Android restarts system services on first boot.
         if(!Android.transientCommandFailure(error)&&error.code!=='ANDROID_DEVICE_UNAVAILABLE')throw error;
         return {ready:false,phase:'booting',detail:'Android is reconnecting. Your phone will open automatically.',serial:phones[platform].serial,needsInstall:false};

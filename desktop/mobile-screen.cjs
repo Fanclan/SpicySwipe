@@ -501,7 +501,7 @@ function videoScrollMedia(visible,name,skip) {
  if(videos.length!==1||skip.a.class!=='android.widget.Button'||skip.a.clickable!=='true'||!skip.enabled||!fullyVisible(skip))return [];
  const [video]=videos,b=bounds(video),body=video.parent,parts=kids(body),player=parts.find(n=>n!==video);
  if(!inert(video)||!b||!fullyVisible(video)||kids(video).length||parts.length!==2||!inert(player)||label(player)||
-    !/^(?:(?:[\w.]+\.)?ycl|rol)$/.test(player.a.class||''))return [];
+    !(observedNativeWrapper(player,true)||/^[\w.]+\.ycl$/.test(player.a.class||'')))return [];
  const frames=kids(player),frame=frames[0],textures=frame?kids(frame):[],texture=textures[0],pb=bounds(player);
  if(frames.length!==1||frame.a.class!=='android.widget.FrameLayout'||!inert(frame)||label(frame)||
     textures.length!==1||texture.a.class!=='android.view.TextureView'||!inert(texture)||label(texture)||kids(texture).length||
@@ -599,6 +599,10 @@ function control(node, allowCompose = false) {
 const discoverTabNames = ['Discover', 'Standouts', 'Likes You', 'Matches', 'Profile Hub'];
 const matchesMessageCount = /^Matches, (?:1 new message|(?:[2-9]|[1-9]\d+) new messages)$/;
 const likesLikeCount = /^Likes You, (?:1 new like|(?:[2-9]|[1-9]\d+) new likes)$/;
+// These observed wrapper names identify candidate roles only. Each caller must
+// still prove its complete inert subtree, ownership and geometry. The older
+// `ycl` player remains scoped to video recognition, not newer loading wrappers.
+const observedNativeWrapper=(node,legacyVideo=false)=>['rol','y2m'].includes(node?.a.class)||(legacyVideo&&node?.a.class==='ycl');
 // Both native Discover placeholders keep the same contiguous row of five tabs.
 function discoverNavigation(find, minY) {
  const tabs = [];
@@ -637,7 +641,7 @@ function blankDiscoverShell(visible, find) {
  if (!tabs || visible.filter(n => label(n)).length !== 6) return false;
  // Observed native builds use matching `rol` or `y2m` wrappers around content
  // and navigation. Each pair must retain the same inert, owned structure.
- const wrappers=visible.filter(n=>['rol','y2m'].includes(n.a.class)),knownWrappers=new Set();
+ const wrappers=visible.filter(n=>observedNativeWrapper(n)),knownWrappers=new Set();
  const children=n=>visible.filter(child=>child.parent===n),sameBox=(a,b)=>a?.a.bounds===b?.a.bounds;
  const inert=n=>n?.enabled&&n.visible&&fullyVisible(n)&&!label(n)&&!n.a.hint&&!n.a['resource-id']&&n.a.editable!=='true'&&n.a['context-clickable']!=='true'&&
   ['clickable','focusable','focused','scrollable','long-clickable','checkable','checked','selected','password'].every(k=>n.a[k]==='false');
@@ -694,7 +698,7 @@ function clippedVideoClockParents(nodes,photoCard=null,reviewVideo=null) {
   if(kids(card).length!==3||controls!==clock||body?.a.class!=='android.view.View'||!body.enabled||!body.visible||label(body)||
     body.a.clickable!=='true'||body.a.focusable!=='true'||['scrollable','long-clickable','focused','checkable','checked','selected','password'].some(k=>body.a[k]==='true')||
     !inert(overlay)||label(overlay)||kids(overlay).length||parts.length!==2||!inert(media)||kids(media).length||!/^Video prompt: \S/.test(label(media))||
-    !(inert(player,'ycl')||inert(player,'rol'))||label(player)||kids(player).length!==1||!inert(frame,'android.widget.FrameLayout')||label(frame)||kids(frame).length!==1||
+    !(observedNativeWrapper(player,true)&&inert(player,player.a.class))||label(player)||kids(player).length!==1||!inert(frame,'android.widget.FrameLayout')||label(frame)||kids(frame).length!==1||
     !inert(texture,'android.view.TextureView')||label(texture)||kids(texture).length)continue;
   const box=bounds(card),port=bounds(viewport),paint=bounds(player),cover=bounds(overlay),selected=photoCard&&bounds(photoCard);
   if(!box||!port||!paint||box.width<160||box.y+box.height!==port.y+port.height||port.height<=box.height||

@@ -71,9 +71,9 @@ function wheelAdvanced(before,after,direction=1){
 // Pixel changes alone cannot establish a new same-name Bumble profile.
 const distinctBumbleProfile=(before,after)=>after.kind==='profile'&&Boolean(after.identity)&&after.identity!==before.identity&&after.name===before.name&&Boolean(before.profileDiscriminator)&&Boolean(after.profileDiscriminator)&&after.profileDiscriminator!==before.profileDiscriminator&&after.controls?.like?.direction==='right';
 class MobileController{
- constructor({android,service,platform,changed=()=>{},random=Math.random,wait=delay,readScreen,photoHashes,readEvidence,checkpointStore,recoverDevice,isManagedPhone=()=>false}){
+ constructor({android,service,platform,changed=()=>{},random=Math.random,wait=delay,readScreen,photoHashes,readEvidence,checkpointStore,recoverDevice,frameworkRecovery,isManagedPhone=()=>false}){
   if(!['hinge','bumble'].includes(platform))throw Error('Unknown mobile platform.');
-  Object.assign(this,{android,service,platform,changed,random,wait,photoHashes,readEvidence,checkpointStore,recoverDevice,isManagedPhone});this.readFailures=0;this.nextFeedRefreshAt=0;this.nextFeedRetryAt=0;this.nextHomeLaunchAt=0;this.loadingFeedRelaunched=false;this.binding=null;this.reservedCount=0;this.recoveryAttempts=0;this.readScreen=readScreen||require('./mobile-screen.cjs').readScreen;
+  Object.assign(this,{android,service,platform,changed,random,wait,photoHashes,readEvidence,checkpointStore,recoverDevice,frameworkRecovery,isManagedPhone});this.readFailures=0;this.nextFeedRefreshAt=0;this.nextFeedRetryAt=0;this.nextHomeLaunchAt=0;this.loadingFeedRelaunched=false;this.binding=null;this.reservedCount=0;this.recoveryAttempts=0;this.readScreen=readScreen||require('./mobile-screen.cjs').readScreen;
   this.config=Config.normalize();this.screen=null;this.draft=null;this.selectedPhoto=null;this.selectedPrompt=null;this.queue=Promise.resolve();this.epoch=0;this.busy=false;this.loaded=false;this.loading=null;this.reviewContext=null;this.visible=true;this.lastAction=null;this.openerAttempts=new Set();this.openerArmed=false;this.watchPending=false;this.abort=new AbortController();
   this.resumeRevision=0;this.coldControl=null;this.verificationArmed=false;this.verificationTimer=null;this.verificationQueued=false;this.completionVerification=null;this.verificationProgress=null;
   this.verificationInstance=randomUUID();this.shuttingDown=false;this.freshVerificationStart=null;this.lastRecovery=null;
@@ -158,8 +158,17 @@ class MobileController{
   const scope=()=>JSON.stringify([this.session.runId,this.session.count,this.session.endsAt,this.session.status,this.session.config,this.config,this.binding,
    {...pending,refreshAttempted:undefined}]);const expected=scope();
   const owned=()=>this.session.epoch===epoch&&this.resumeRevision===data.expectedResumeEpoch&&this.lastAction===pending&&scope()===expected&&!this.storageError&&!this.draft;
-  await this.consent(t);this.assert(t,owned);await this.verifyBinding(t);this.assert(t,owned);
-  const resolved=await this.reconcilePending(pending,t,owned,true);this.assert(t);
+  let resolved;
+  try{
+   if(await this.recoverManagedFramework(t,owned,null,{continuation:true}))return this.snapshot();
+   await this.consent(t);this.assert(t,owned);await this.verifyBinding(t);this.assert(t,owned);
+   resolved=await this.reconcilePending(pending,t,owned,true);this.assert(t);
+  }catch(error){
+   if(['MOBILE_STORAGE_FAILURE','MOBILE_DEVICE_CHANGED'].includes(error.code)||this.storageError)throw error;
+   this.assert(t,owned);this.recordReadFailure(error);
+   if(this.canVerifyAutomatically()&&await this.recoverManagedFramework(t,owned,error))return this.snapshot();
+   throw error;
+  }
   this.reason=resolved?'Previous action transition verified.':this.lastAction?.confirmation?.issued===false?
    'A required confirmation remains unacknowledged. No confirmation was retried.':this.screen?.reason||'The previous action is still unconfirmed. Two matching transition observations are required; no Like was repeated.';
   this.persist();return this.snapshot();
@@ -329,6 +338,56 @@ class MobileController{
  invalidateResume(){this.resumeRevision++}
  invalidate(reason='Mobile context changed',{stop=false}={}){if(!this.loaded)this.coldControl={stop:stop||this.coldControl?.stop===true,reason};this.openerArmed=false;this.verificationArmed=false;this.epoch++;this.invalidateResume();this.abort.abort();this.abort=new AbortController();this.android.cancelInput();stop?this.session.stop():this.session.pause();this.draft=null;this.selectedPhoto=null;this.selectedPrompt=null;this.reviewContext=null;this.screen=null;this.reason=reason;this.notify()}
  drain(){return this.queue.catch(()=>{})}
+ // Startup preparation and its diagnostic reads share the native work lane.
+ prepareManaged(prepare,current){
+  const epoch=this.epoch,owned=()=>epoch===this.epoch&&!this.shuttingDown&&current();
+  const job=this.queue.then(async()=>{
+   if(!owned())throw Error('Managed phone preparation canceled.');await this.load();
+   if(!owned())throw Error('Managed phone preparation canceled.');this.busy=true;this.notify();
+   try{
+    if(this.android.serial){
+     const pending=await this.recoverManagedFramework(this.token(),owned,null,{startup:true,continuation:true});
+     if(pending)return pending.prepared||{ready:false,phase:pending.recovering?'booting':'attention',detail:this.reason,serial:this.android.serial,needsInstall:false};
+    }
+    let result,error;
+    try{result=await prepare(owned)}catch(e){error=e;}
+    if(!owned())throw Error('Managed phone preparation canceled.');
+    if(error&&!['ANDROID_COMMAND_FAILED','ANDROID_COMMAND_TIMEOUT','ANDROID_DEVICE_UNAVAILABLE'].includes(error.code))throw error;
+    if(this.android.serial){
+     if(error)this.recordReadFailure(error);
+     const recovered=await this.recoverManagedFramework(this.token(),owned,error,{startup:true,continuation:result?.ready===true});
+     if(recovered)return recovered.prepared||{ready:false,phase:recovered.recovering?'booting':'attention',detail:this.reason,serial:this.android.serial,needsInstall:false};
+    }
+    if(error)throw error;return result;
+   }finally{this.busy=false;this.notify()}
+  });this.queue=job.catch(()=>{});return job;
+ }
+ recordReadFailure(error){
+  if(!transientRead.has(error?.code))return;
+  const at=this.session.now(),operation=error.diagnostics?.operation;
+  if(Number.isFinite(at)&&at>=0)this.lastRecovery={at,code:error.code,...(recoveryOperations.has(operation)?{operation}:{})};
+ }
+ async recoverManagedFramework(t,valid,error,{startup=false,continuation=false}={}){
+  if(!this.frameworkRecovery||!this.loaded||!this.checkpointStore||this.storageError||this.draft||
+     (!startup&&(!this.isManagedPhone(this.binding)||(!continuation&&!['ANDROID_COMMAND_FAILED','ANDROID_COMMAND_TIMEOUT','ANDROID_DEVICE_UNAVAILABLE','ANDROID_FOREGROUND_UNAVAILABLE'].includes(error?.code)))))return null;
+  this.assert(t,valid);this.persist();const checkpoint=structuredClone(this.checkpoint()),expected=JSON.stringify(checkpoint);
+  const current=()=>{try{this.assert(t,valid);return !this.storageError&&!this.draft&&JSON.stringify(this.checkpoint())===expected}catch{return false}};
+  const result=await this.frameworkRecovery({checkpoint,current,getCheckpoint:()=>this.checkpoint(),wait:ms=>this.wait(ms,t.signal),diagnose:!continuation});
+  this.assert(t,current);
+  if(result?.recovered){
+   this.screen=null;this.reviewContext=null;this.selectedPhoto=null;this.selectedPrompt=null;this.skipOffer=null;
+   this.reason='Android recovered. Verifying the existing profile action before continuing.';return result;
+  }
+  if(result?.attention){
+   this.reason=result.reason;this.verificationArmed=false;this.openerArmed=false;this.session.pause();this.notify();return result;
+  }
+  if(result?.recovering){this.reason=result.reason;return result;}
+  return null;
+ }
+ async requireFrameworkReady(t,valid=()=>true){
+  const state=await this.recoverManagedFramework(t,valid,null,{startup:true,continuation:true});
+  if(state&&!state.recovered)throw Error(this.reason||'Android framework recovery is still in progress.');
+ }
  enqueue(fn,{session=false,alreadyRunning,editsPaused=false}={}){
   // An edit supersedes a pending resume immediately. Its completion also invalidates reads made while it was pending.
   const invalidateObservation=editsPaused&&this.session.status!=='running';
@@ -724,6 +783,8 @@ class MobileController{
   // A manual Skip may have consumed the final slot while this worker was queued.
   if(!valid())return;
   try{
+   const continuing=await this.recoverManagedFramework(t,valid,null,{continuation:true});
+   if(continuing)return {retryAfter:5000,phase:continuing.recovering?'recovering device':continuing.recovered?'revalidating device':'waiting for device attention'};
    let observed=await this.read(t);this.assert(t,valid);
    if(this.platform==='bumble'&&observed.kind==='blocked'&&observed.bumblePhotoViewerKey&&!this.lastAction){
     const recovery=await this.recoverBumbleViewer(observed,t,valid);if(recovery)return recovery;
@@ -802,11 +863,16 @@ class MobileController{
    // throws. Keep terminal verification alive without handing it another action.
    if(this.lastAction&&this.session.status==='complete'&&!this.storageError&&!['MOBILE_STORAGE_FAILURE','MOBILE_DEVICE_CHANGED'].includes(error.code)){
     this.session.count=Math.max(this.session.count,this.reservedCount);
+    this.recordReadFailure(error);
+    if(this.canVerifyAutomatically()&&await this.recoverManagedFramework(t,()=>this.canVerifyAutomatically(),error))return;
     this.reason=this.screen?.reason||'The final action is unconfirmed. Verification will continue without another Like.';
     this.persist();return;
    }
    if(!valid())throw error;
    if(['MOBILE_STORAGE_FAILURE','MOBILE_DEVICE_CHANGED'].includes(error.code)||this.storageError)throw error;
+   this.recordReadFailure(error);
+   const framework=await this.recoverManagedFramework(t,valid,error);
+   if(framework)return {retryAfter:5000,phase:framework.recovering?'recovering device':framework.recovered?'revalidating device':'waiting for device attention'};
    if(this.lastAction)return this.pendingWait(error);
    if(error.code==='MOBILE_PHOTO_MISMATCH')return {retryAfter:1000,phase:'waiting to reopen Discover'};
    if(error.code==='MOBILE_ALTERNATE_UNAVAILABLE'){
@@ -816,8 +882,6 @@ class MobileController{
    if(!transientRead.has(error.code))throw error;
    // Historical for this controller process, including across successful reads.
    // Deliberately absent from checkpoints and independent of retry decisions.
-   const at=this.session.now(),operation=error.diagnostics?.operation;
-   if(Number.isFinite(at)&&at>=0)this.lastRecovery={at,code:error.code,...(recoveryOperations.has(operation)?{operation}:{})};
    const failures=++this.readFailures,retryAfter=Math.min(60000,5000*2**Math.min(failures-1,4));
    this.reason='Recovering the device screen; no profile action is being retried.';
    if(failures<=2)return {retryAfter,phase:'recovering screen'};
@@ -1792,7 +1856,7 @@ class MobileController{
   }
   if(action==='resetCount'){
    this.assertResetCount(data);
-   return this.enqueue(t=>this.resetCount(data,t));
+   return this.enqueue(async t=>{await this.requireFrameworkReady(t);return this.resetCount(data,t)});
   }
   if(action==='pause'||action==='stop'){
    const stop=action==='stop',reason=stop?'Stopped.':'Paused.';
@@ -1838,6 +1902,7 @@ class MobileController{
   const manual=['review','act','generate','insert','send'].includes(action);
   const assertOwnership=()=>{if(manual&&this.session.status==='running')throw Error('Pause the running session before manual mobile actions.');};assertOwnership();
   return this.enqueue(async t=>{assertOwnership();await this.load(t);assertFreshStart();if(action==='context'){await this.read(t);return this.snapshot()}
+   if(action==='start'||manual)await this.requireFrameworkReady(t,()=>{assertOwnership();assertFreshStart();return true});
    if(action==='config'){
     if(this.session.status==='running')throw Error('Pause the session before editing its settings.');
     const next=Config.normalize(data,this.config);

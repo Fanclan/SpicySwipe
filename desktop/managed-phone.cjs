@@ -109,6 +109,12 @@ class ManagedPhone {
     const boot = await this.device.managedBoot(serial, avd);
     check();
     if (boot.phase !== 'ready') {
+      // A framework init hang may precede boot completion. Selecting the exact
+      // assigned AVD permits queued read-only diagnosis; it grants no app input.
+      if(boot.phase==='booting'&&this.device.serial!==serial&&typeof this.device.deviceIdentity==='function'){
+        await this.device.select(serial);check();const identity=await this.device.deviceIdentity();check();
+        if(identity.serial!==serial||identity.avd!==avd)throw Error('The assigned Android phone has an unexpected identity.');
+      }
       return { ready: false, phase: boot.phase, detail: boot.detail, serial, needsInstall: false };
     }
     if (this.readLocationReceipt) {
