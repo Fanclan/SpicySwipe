@@ -85,10 +85,10 @@ test('actual controller shutdown and restore preserve recovery without resuming 
  const after=restored.checkpoint();for(const key of ['pendingAction','binding','config','verificationProgress'])assert.deepEqual(after[key],original[key]);assert.equal(after.session.limit,1000);assert.equal(after.session.endsAt,null);restored.shutdown();
 });
 
-function android(t,{healthy=false,changedBoot=false,wrongAvd=false,windowOverride}={}){
- const sdk=fs.mkdtempSync(path.join(os.tmpdir(),'spicyswipe-framework-adb-'));t.after(()=>fs.rmSync(sdk,{recursive:true,force:true}));fs.mkdirSync(path.join(sdk,'platform-tools'));fs.writeFileSync(path.join(sdk,'platform-tools','adb'),'');const calls=[];let bootReads=0;
- const a=new Android({sdkRoot:sdk,execFile:(_file,args,_options,callback)=>{
-  calls.push(args);assert.deepEqual(args.slice(0,2),['-s',phones.bumble.serial]);let value='',error=null;const command=args.slice(2).join(' ');
+function android(t,{healthy=false,changedBoot=false,wrongAvd=false,windowOverride,platform=process.platform}={}){
+ const sdk=fs.mkdtempSync(path.join(os.tmpdir(),'spicyswipe-framework-adb-'));t.after(()=>fs.rmSync(sdk,{recursive:true,force:true}));fs.mkdirSync(path.join(sdk,'platform-tools'));fs.writeFileSync(path.join(sdk,'platform-tools',platform==='win32'?'adb.exe':'adb'),'');const calls=[],executables=[];let bootReads=0;
+ const a=new Android({sdkRoot:sdk,platform,execFile:(file,args,_options,callback)=>{
+  executables.push(file);calls.push(args);assert.deepEqual(args.slice(0,2),['-s',phones.bumble.serial]);let value='',error=null;const command=args.slice(2).join(' ');
   if(command==='emu avd name')value=(wrongAvd?'Other':phones.bumble.avd)+'\nOK';
   else if(command==='shell cat /proc/sys/kernel/random/boot_id')value=changedBoot&&++bootReads>1?'22222222-2222-4222-8222-222222222222':boot;
   else if(command==='shell cat /proc/uptime')value='600.12 42.3';
@@ -103,8 +103,17 @@ function android(t,{healthy=false,changedBoot=false,wrongAvd=false,windowOverrid
   else if(command==='shell dumpsys dropbox --print system_server_watchdog')value='private watchdog proof';
   else if(command==='reboot')value='';else assert.fail('Unexpected native command: '+command);
   queueMicrotask(()=>callback(error,value,''));
- }});a.serial=phones.bumble.serial;return {a,calls};
+ }});a.serial=phones.bumble.serial;return {a,calls,executables};
 }
+for(const platform of ['win32','linux'])test('framework probe uses the selected platform executable: '+platform,async t=>{
+ for(const healthy of [false,true]){
+  const {a,calls,executables}=android(t,{platform,healthy});
+  const result=await a.managedFrameworkProbe(phones.bumble,()=>true,{diagnostics:true});
+  assert.equal(result.responsive,healthy);assert.equal(result.frameworkFailure,healthy?null:'not-ready');assert.equal(result.bootId,boot);
+  assert.ok(executables.length>0);assert.ok(executables.every(file=>path.basename(file)===(platform==='win32'?'adb.exe':'adb')));
+  assert.equal(calls.some(args=>args.includes('dropbox')),!healthy);assert.ok(!calls.some(args=>args.includes('reboot')||args.includes('input')||args.includes('kill')));
+ }
+});
 test('framework probe distinguishes a live ADB transport from a failed hierarchy and retains boot scope',async t=>{
  const {a,calls}=android(t);assert.equal(typeof a.managedFrameworkProbe,'function');const result=await a.managedFrameworkProbe(phones.bumble,()=>true,{diagnostics:true});assert.equal(result.responsive,false);assert.equal(result.bootId,boot);assert.equal(result.systemServer,'600');assert.equal(result.uptimeMs,600120);assert.equal(result.watchdog,'private watchdog proof');assert.ok(!calls.some(args=>args.includes('reboot')||args.includes('input')||args.includes('kill')));
 });
