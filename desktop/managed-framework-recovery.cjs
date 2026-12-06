@@ -49,10 +49,10 @@ class ManagedFrameworkRecovery{
   if(!checkpoint||checkpoint.platform!==this.platform||!checkpoint.session||!checkpoint.config)throw Error('The managed recovery checkpoint is unavailable.');
   const {runId}=checkpoint.session;
   if(runId&&(checkpoint.binding?.serial!==this.binding.serial||checkpoint.binding?.avd!==this.binding.avd))throw Error('The managed recovery device binding changed.');
-  // Shutdown pauses a run and disarms background verification. These lifecycle
-  // fields do not revoke its consumed recovery receipt or resume its worker.
+  // Shutdown and scheduled breaks change lifecycle/scheduler state between
+  // polls. They do not revoke a consumed recovery receipt or resume its worker.
   // Every per-call checkpoint field still participates in the ownership guard.
-  const value=structuredClone(checkpoint);for(const key of ['status','phase','nextActionAt','error'])delete value.session[key];
+  const value=structuredClone(checkpoint);for(const key of ['status','phase','nextActionAt','error','nextBreakAt','breakUntil'])delete value.session[key];
   delete value.verificationArmed;
   return digest(value);
  }
