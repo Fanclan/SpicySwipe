@@ -635,15 +635,15 @@ function blankDiscoverShell(visible, find) {
   return find(badge?label(badge):text);
  },box.y+box.height);
  if (!tabs || visible.filter(n => label(n)).length !== 6) return false;
- // The current native build wraps the content and navigation in two `rol`
- // containers. Accept those observed inert roles, not arbitrary wrapper classes.
- const wrappers=visible.filter(n=>n.a.class==='rol'),knownWrappers=new Set();
+ // Observed native builds use matching `rol` or `y2m` wrappers around content
+ // and navigation. Each pair must retain the same inert, owned structure.
+ const wrappers=visible.filter(n=>['rol','y2m'].includes(n.a.class)),knownWrappers=new Set();
  const children=n=>visible.filter(child=>child.parent===n),sameBox=(a,b)=>a?.a.bounds===b?.a.bounds;
  const inert=n=>n?.enabled&&n.visible&&fullyVisible(n)&&!label(n)&&!n.a.hint&&!n.a['resource-id']&&n.a.editable!=='true'&&n.a['context-clickable']!=='true'&&
   ['clickable','focusable','focused','scrollable','long-clickable','checkable','checked','selected','password'].every(k=>n.a[k]==='false');
  const within=(node,owner)=>{for(let p=node;p;p=p.parent)if(p===owner)return true;return false};
  if(wrappers.length){
-  if(wrappers.length!==2)return false;
+  if(wrappers.length!==2||wrappers[0].a.class!==wrappers[1].a.class)return false;
   for(const [index,wrapper]of wrappers.entries()){
    const parts=children(wrapper),child=parts[0],parent=wrapper.parent;
    if(!inert(wrapper)||parent?.a.class!=='android.view.View'||!inert(parent)||parts.length!==1||!inert(child)||!sameBox(wrapper,child))return false;

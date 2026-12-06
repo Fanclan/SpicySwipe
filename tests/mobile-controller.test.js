@@ -1878,6 +1878,31 @@ test('a Matches message badge on blank Discover preserves the original pending L
  assert.deepEqual(x.c.checkpoint().pendingAction,guard);assert.equal(x.c.session.count,12);assert.equal(x.c.session.runId,runId);
  assert.deepEqual(x.calls,[]);
 });
+test('captured y2m loading shell relaunches once without confirming or repeating the pending Like',async()=>{
+ const xml=require('node:fs').readFileSync(require('node:path').join(__dirname,'fixtures/mobile/hinge-loading-y2m-wrappers.xml'),'utf8');
+ const x=await loadingHinge();x.c.readScreen=require('../desktop/mobile-screen.cjs').readScreen;x.set(xml);
+ const runId='c'.repeat(32),guard={kind:'like',runId,sessionEndsAt:null,name:'Sample',identity:'d'.repeat(64),count:935,issued:true,createdAt:Date.now()-60000};
+ x.c.config.swipe={...x.c.config.swipe,maxSwipes:1000,sessionMinutes:null};
+ Object.assign(x.c.session,{runId,endsAt:null,count:935,config:x.c.config.swipe});x.c.lastAction=guard;x.c.reservedCount=935;
+ x.c.verificationProgress={runId,count:934};let saved,refreshes=0;
+ x.c.checkpointStore={read:()=>null,write:value=>{saved=structuredClone(value)}};
+ x.android.refreshFeed=async(platform,valid,_wait,beforeStop)=>{
+  await beforeStop();assert.equal(platform,'hinge');assert.ok(valid());refreshes++;
+  assert.deepEqual(saved.pendingAction,guard);assert.equal(saved.loadingFeedRelaunched,true);
+  assert.equal(saved.session.count,935);assert.deepEqual(saved.verificationProgress,{runId,count:934});
+ };
+ await x.run();assert.equal(x.c.screen.kind,'feedLoading');assert.equal(refreshes,1);
+ x.c.nextFeedRefreshAt=0;await x.run();assert.equal(refreshes,1,'one uncertain loading episode cannot repeat its relaunch');
+ assert.deepEqual(x.c.checkpoint().pendingAction,guard);assert.deepEqual(x.c.checkpoint().verificationProgress,{runId,count:934});
+ assert.equal(x.c.session.count,935);assert.equal(x.c.session.runId,runId);assert.equal(x.c.session.endsAt,null);
+ assert.equal(x.c.session.config.maxSwipes,1000);assert.equal(x.c.completionVerification,null);assert.deepEqual(x.calls,[]);
+ const restored=await loadingHinge();restored.c.readScreen=x.c.readScreen;restored.set(xml);
+ restored.c.restoreCheckpoint(saved);restored.c.session.status='running';restored.c.nextFeedRefreshAt=0;
+ restored.android.refreshFeed=async()=>assert.fail('A restart cannot rearm the same pending loading episode');
+ await restored.run();assert.deepEqual(restored.c.checkpoint().pendingAction,guard);
+ assert.deepEqual(restored.c.checkpoint().verificationProgress,{runId,count:934});assert.equal(restored.c.session.count,935);
+ assert.deepEqual(restored.calls,[]);
+});
 test('paused managed Hinge can resume on a verified blank Discover shell with the existing deadline', async () => {
  const x=await loadingHinge();x.c.wait=()=>new Promise(()=>{});x.c.session.wait=x.c.wait;
  x.c.session.status='paused';const deadline=x.c.session.endsAt;
