@@ -51,9 +51,11 @@ test('a location reload continues the original session without repeating the pre
  assert.equal(clicks,0);assert.equal(replacement.api.snapshot().session.phase,'waiting for next profile');
 });
 test('a location reload preserves a break and completes with exactly the original budget',async t=>{
- const old=await swipeSetup(t,{allowBackground:true,browsePhotos:false,maxSwipes:2,breaksEnabled:true,breakEvery:1});
+ // Waits resolve on demand, so both Session clocks must also be deterministic.
+ const now=1700000000000,onSession=session=>{session.now=()=>now};
+ const old=await swipeSetup(t,{allowBackground:true,browsePhotos:false,maxSwipes:2,breaksEnabled:true,breakEvery:1},{onSession});
  await old.api.request('start');old.waits.shift()();await tick();
- const checkpoint=old.api.prepareLocationReload();const replacement=await swipeSetup(t);
+ const checkpoint=old.api.prepareLocationReload();const replacement=await swipeSetup(t,{},{onSession});
  replacement.dom.window.document.querySelector('article').setAttribute('data-user-id','next');
  replacement.api.restoreLocationReload(checkpoint);
  assert.equal(replacement.api.snapshot().session.phase,'break');
