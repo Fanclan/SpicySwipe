@@ -70,6 +70,9 @@ function wheelAdvanced(before,after,direction=1){
 }
 // Pixel changes alone cannot establish a new same-name Bumble profile.
 const distinctBumbleProfile=(before,after)=>after.kind==='profile'&&Boolean(after.identity)&&after.identity!==before.identity&&after.name===before.name&&Boolean(before.profileDiscriminator)&&Boolean(after.profileDiscriminator)&&after.profileDiscriminator!==before.profileDiscriminator&&after.controls?.like?.direction==='right';
+const anonymousBumbleFooter=s=>s?.kind==='profile'&&s.actionStrategy==='footer'&&!s.name&&!s.identity&&!s.footerScrollSurface&&
+ /^[a-f0-9]{64}$/.test(s.bumbleWheelKey||'')&&Number.isInteger(s.bumbleWheelPoint?.x)&&Number.isInteger(s.bumbleWheelPoint?.y)&&
+ !s.controls?.composer&&!s.controls?.sendLike&&!s.controls?.sendMessage&&!s.composerText?.trim();
 class MobileController{
  constructor({android,service,platform,changed=()=>{},random=Math.random,wait=delay,readScreen,photoHashes,readEvidence,checkpointStore,recoverDevice,frameworkRecovery,isManagedPhone=()=>false}){
   if(!['hinge','bumble'].includes(platform))throw Error('Unknown mobile platform.');
@@ -1401,7 +1404,50 @@ class MobileController{
   if(!s.controls?.[key])throw transientError('Bumble ordinary Like footer was not reached within the review limit.');
   s=await this.fresh(s,t,valid);this.assert(t,valid);
   this.reserveAction({kind,identity:original.identity,name:original.name,profileDiscriminator:original.profileDiscriminator||null});
-  let issued=false;try{await this.finalTap(s.controls[key],t,valid,()=>{issued=true},kind);this.assert(t,valid);await this.transition(original,t,valid)}finally{if(issued)commit()}
+  const pending=this.lastAction,count=pending.count,epoch=run.epoch;
+  const scope=()=>JSON.stringify([run.runId,run.endsAt,run.config,this.config,this.binding,this.reservedCount,
+   run.nextBreakAt,run.breakUntil,this.resumeRevision]);
+  const expected=scope(),action=JSON.stringify({...pending,issued:undefined}),progress=JSON.stringify(this.verificationProgress);
+  let issued=false,acknowledged=false,exhausted;
+  try{
+   await this.finalTap(s.controls[key],t,valid,()=>{issued=true},kind);acknowledged=true;this.assert(t,valid);
+   try{await this.transition(original,t,valid,false,kind==='like'&&run.status==='running'&&this.isManagedPhone(this.binding))}catch(error){
+    if(error.code!=='MOBILE_BUMBLE_FOOTER_UNCONFIRMED')throw error;
+    exhausted=error;
+   }
+  }finally{if(issued)commit()}
+  if(exhausted){
+   // Continue only this acknowledged, already committed Like. Keeping the work
+   // in the same Session act avoids both the pending retry delay and an implicit
+   // second commit; the next Like still receives its full configured delay.
+   const base=()=>valid()&&this.platform==='bumble'&&kind==='like'&&this.loaded&&this.checkpointStore&&
+    !this.shuttingDown&&!this.storageError&&this.verificationArmed&&run.status==='running'&&run.epoch===epoch&&
+    scope()===expected&&run.count===count&&this.reservedCount===count&&!run.timeExpired()&&
+    Number.isSafeInteger(run.config.maxSwipes)&&count<run.config.maxSwipes&&
+    run.breakUntil==null&&(!run.config.breaksEnabled||run.count<run.nextBreakAt)&&
+    this.isManagedPhone(this.binding)&&this.binding.serial===t.serial&&this.config.mode==='like'&&
+    this.config.swipe.likeRatio===1&&run.config.likeRatio===1&&!this.config.autoOpeners&&!this.config.autoSend&&
+    !this.draft&&!this.selectedPhoto&&!this.selectedPrompt&&!this.reviewContext&&!this.skipOffer&&!this.openerArmed&&
+    (this.visible||(this.config.swipe.allowBackground&&run.config.allowBackground));
+   const held=()=>base()&&this.lastAction===pending&&pending.issued===true&&!pending.confirmation&&
+    pending.runId===run.runId&&pending.sessionEndsAt===run.endsAt&&JSON.stringify({...pending,issued:undefined})===action&&
+    JSON.stringify(this.verificationProgress)===progress&&this.verificationProgress?.runId===run.runId&&
+    this.verificationProgress.count===count-1;
+   const observation=card=>anonymousBumbleFooter(card)||card?.kind==='empty'||
+    (card?.kind==='profile'&&card.identity&&card.identity!==pending.identity&&
+     (card.name!==pending.name||distinctBumbleProfile(pending,card)));
+   const owned=()=>held()&&this.observedForeground==='com.bumble.app'&&observation(this.screen)&&
+    !this.screen.controls?.composer&&!this.screen.controls?.sendLike&&!this.screen.controls?.sendMessage&&!this.screen.composerText?.trim();
+   if(!acknowledged||!owned()||!anonymousBumbleFooter(this.screen))throw exhausted;
+   await this.consent(t);this.assert(t,owned);
+   // Preserve the independent entry observation from the usual next sessionStep.
+   await this.read(t);this.assert(t,owned);
+   if(!await this.reconcilePending(pending,t,owned))throw exhausted;
+   // resolvePending deliberately retires held(). Check the resolved ledger and
+   // unchanged run separately, without reusing the old pending-action predicate.
+   this.assert(t,()=>base()&&!this.lastAction&&this.verificationProgress?.runId===run.runId&&
+    this.verificationProgress.count===count&&!this.completionVerification);
+  }
   return this.snapshot();
  }
  async swipeBumble(kind,s,t,valid,commit){
@@ -1732,14 +1778,15 @@ class MobileController{
   this.reviewContext={identity:s.identity,screenKey:s.screenKey,entry,alternate,expectedTarget:alternate?selected:null,
    preferredPrompt,promptEpoch:preferredPrompt?this.session.epoch:null,context:{name,bio:[...contexts].filter(Boolean).join('\n').slice(0,12000),history:[]}};this.notify();return s;
  } async record(kind){await this.service.request('record',{kind,detail:this.platform==='hinge'?'Hinge desktop':'Bumble desktop'})}
- async transition(before,t,valid=()=>true,allowOffer=false){
-  let offerHandled=false,evidenceChecked=false,last,candidate=null,candidateReads=0;
+ async transition(before,t,valid=()=>true,allowOffer=false,reportBumbleFooter=false){
+  let offerHandled=false,evidenceChecked=false,last,candidate=null,candidateReads=0,onlyFooter=true;
   const legacy=this.verificationProgress?.runId!==this.session.runId;
   for(let i=0;i<(allowOffer?6:3);i++){
    await this.wait(700,t.signal);this.assert(t,valid);let after=await this.read(t);this.assert(t,valid);
    if(!evidenceChecked&&after.kind==='profile'&&!after.identity&&after.name&&after.name!==before.name){evidenceChecked=true;after=await this.identifyProfile(after,t,valid);}
    if(this.platform==='bumble'&&dismissibleBumbleScreens.has(after.kind))after=await this.dismissBumbleReminder(after,t,valid);
    last=after;
+   onlyFooter=onlyFooter&&anonymousBumbleFooter(after);
    const changed=after.kind==='empty'||(this.platform==='bumble'&&distinctBumbleProfile(before,after))||
     ((after.kind==='profile'||(legacy&&before.kind!=='likeOffer'&&after.kind==='like'))&&after.identity&&(legacy||after.identity!==before.identity)&&after.name!==before.name)||
     (legacy&&after.kind==='conversation'&&after.identity&&after.identity!==before.identity);
@@ -1749,7 +1796,9 @@ class MobileController{
     await this.confirmPendingAction(after,after.controls.sendLike,t,valid);continue;
    }
   }
-  throw Error('Could not confirm the action transition. It will not be retried on this profile.'+(last?.reason?' '+last.reason:''));
+  const error=Error('Could not confirm the action transition. It will not be retried on this profile.'+(last?.reason?' '+last.reason:''));
+  if(reportBumbleFooter&&this.platform==='bumble'&&before.actionStrategy==='footer'&&onlyFooter)error.code='MOBILE_BUMBLE_FOOTER_UNCONFIRMED';
+  throw error;
  }
  async submitLike(screen,original,t,valid,commit,verifyForm,previewScope=null,nativeTransaction=false){
   if(previewScope){await this.consent(t);await this.verifyBinding(t);this.assert(t,valid);}
