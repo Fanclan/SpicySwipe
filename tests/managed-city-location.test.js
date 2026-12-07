@@ -134,7 +134,9 @@ test('Linux supervisor worker uses the verified ADB target and records only its 
  const args=[script,phone.avd,phone.serial,String(process.pid)];
  const env={...process.env,ANDROID_HOME:tmp,TMPDIR:tmp,SPICYSWIPE_ANDROID_CITY_LOCATION:''};
  // The unconfigured worker does not need an SDK.
- assert.equal(spawnSync(process.execPath,args,{env,timeout:5000}).status,0);
+ // Bound startup without imposing a five-second performance limit on a busy host.
+ const unconfigured=spawnSync(process.execPath,args,{env,timeout:30000});
+ assert.ifError(unconfigured.error);assert.equal(unconfigured.signal,null);assert.equal(unconfigured.status,0);
  env.SPICYSWIPE_ANDROID_CITY_LOCATION='12.34,-56.78';
  fs.mkdirSync(path.join(tmp,'platform-tools'));
  const adb=path.join(tmp,'platform-tools','adb');
