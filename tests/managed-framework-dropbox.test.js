@@ -122,7 +122,9 @@ test('bounded class-init evidence retains the existing one-reboot pending-action
      {...await f.probe(),uptimeMs:600000+time,deviceTimeMs:now+time};
    },
    rebootManagedFramework:async(_binding,expected,current,reserve)=>{
-    assert.equal(expected,boot);assert.equal(current(),true);reserve();assert.equal(fs.readdirSync(directory).length,1);reboots++;
+    assert.equal(expected,boot);assert.equal(current(),true);reserve();
+    const receipt=JSON.parse(fs.readFileSync(path.join(directory,recovery.scopeKey(checkpoint)+'.json'),'utf8'));
+    assert.equal(receipt.bootId,expected);assert.equal(receipt.scope,recovery.scope(checkpoint));reboots++;
     if(lostAck)throw Object.assign(Error('Lost reboot acknowledgment'),{code:'ANDROID_COMMAND_TIMEOUT'});
    }};
   const recovery=new ManagedFrameworkRecovery({platform:'bumble',device:native,directory,now:()=>time,readLocationReceipt:async()=>newBoot});
