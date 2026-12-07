@@ -7,8 +7,8 @@ const phones = Object.freeze({
 });
 
 // Parse only the observed Android startup dialogs. No app content, generic ANR,
-// extra action, or partial hierarchy is allowed to supply a Wait coordinate.
-function knownStartupAnrWait(xml,title,titleHeight=54){
+// extra action, or partial hierarchy is allowed to supply an input coordinate.
+function knownStartupDialog(xml,title,titleHeight=54,bluetoothCrash=false){
  if(typeof xml!=='string'||Buffer.byteLength(xml)>16384)return null;
  const source=xml.trim().replace(/^<\?xml\s+version=(["'])1\.0\1(?:\s+encoding=(["'])UTF-8\2)?(?:\s+standalone=(["'])(?:yes|no)\3)?\s*\?>/,'').trim();
  const root=/^<hierarchy\s+rotation="0"\s*>([\s\S]*)<\/hierarchy>$/.exec(source);
@@ -43,8 +43,8 @@ function knownStartupAnrWait(xml,title,titleHeight=54){
   [3,'android.widget.FrameLayout','customPanel','',[0,90+delta,620,238]],
   [7,'android.widget.FrameLayout','custom','',[0,90+delta,620,238]],
   [8,'android.widget.LinearLayout','','',[0,90+delta,620,238]],
-  [9,'android.widget.Button','aerr_close','Close app',[0,120+delta,620,96]],
-  [9,'android.widget.Button','aerr_wait','Wait',[0,216+delta,620,96]]
+  [9,'android.widget.Button',bluetoothCrash?'aerr_app_info':'aerr_close',bluetoothCrash?'App info':'Close app',[0,120+delta,620,96]],
+  [9,'android.widget.Button',bluetoothCrash?'aerr_close':'aerr_wait',bluetoothCrash?'Close app':'Wait',[0,216+delta,620,96]]
  ];
  const frame=nodes[1].box,scale=frame.width/620;
  for(const [i,[parent,type,id,text,rect]]of schema.entries()){
@@ -55,12 +55,13 @@ function knownStartupAnrWait(xml,title,titleHeight=54){
      ['checkable','checked','focused','long-clickable','context-clickable','password','selected','editable'].some(k=>a[k]==='true')||
      box.x!==frame.x+rect[0]*scale||box.y!==frame.y+rect[1]*scale||box.width!==rect[2]*scale||box.height!==rect[3]*scale)return null;
  }
- return {key:createHash('sha256').update(JSON.stringify(nodes)).digest('hex'),wait:{...nodes[11].box}};
+ return {key:createHash('sha256').update(JSON.stringify(nodes)).digest('hex'),[bluetoothCrash?'close':'wait']:{...nodes[11].box}};
 }
-function knownSystemUiWait(xml){return knownStartupAnrWait(xml,"System UI isn't responding");}
-function knownHingeAnrWait(xml){return knownStartupAnrWait(xml,"Hinge isn't responding");}
-function knownBumbleAnrWait(xml){return knownStartupAnrWait(xml,"Bumble isn't responding");}
-function knownPixelLauncherWait(xml){return knownStartupAnrWait(xml,"Pixel Launcher isn't responding",49);}
+function knownSystemUiWait(xml){return knownStartupDialog(xml,"System UI isn't responding");}
+function knownHingeAnrWait(xml){return knownStartupDialog(xml,"Hinge isn't responding");}
+function knownBumbleAnrWait(xml){return knownStartupDialog(xml,"Bumble isn't responding");}
+function knownPixelLauncherWait(xml){return knownStartupDialog(xml,"Pixel Launcher isn't responding",49);}
+function knownBluetoothCrashClose(xml){return knownStartupDialog(xml,'Bluetooth keeps stopping',54,true);}
 
 // A consumed receipt is never replaced or removed, even after an uncertain tap
 // or a partially failed write. Separate files make concurrent reservations safe.
@@ -70,11 +71,11 @@ class BootRecoveryStore{
   const platform=Object.keys(phones).find(p=>phones[p].serial===binding?.serial&&phones[p].avd===binding?.avd);
   if(!platform||typeof binding.bootId!=='string'||! /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(binding.bootId))
    throw Error('A current managed phone boot binding is required for startup recovery.');
-  if(!['system-ui','hinge-app','bumble-app','pixel-launcher','pixel-launcher-open'].includes(kind)||
-     kind==='hinge-app'&&platform!=='hinge'||kind==='bumble-app'&&platform!=='bumble')
+  if(!['system-ui','hinge-app','bumble-app','pixel-launcher','pixel-launcher-open','bluetooth-crash'].includes(kind)||
+     ['hinge-app','bluetooth-crash'].includes(kind)&&platform!=='hinge'||kind==='bumble-app'&&platform!=='bumble')
    throw Error('The startup recovery scope must match the assigned managed app or Android system component.');
   const suffix=kind==='system-ui'?'':['hinge-app','bumble-app'].includes(kind)?'-app':'-'+kind;
-  const metadata=kind==='system-ui'?{}:{kind,package:kind==='pixel-launcher'?'com.google.android.apps.nexuslauncher':
+  const metadata=kind==='system-ui'?{}:{kind,package:kind==='bluetooth-crash'?'com.google.android.bluetooth':kind==='pixel-launcher'?'com.google.android.apps.nexuslauncher':
     {hinge:'co.hinge.app',bumble:'com.bumble.app'}[platform]};
   return {file:path.join(this.directory,platform+suffix+'-'+binding.bootId+'.json'),
    receipt:{version:1,...metadata,serial:binding.serial,avd:binding.avd,bootId:binding.bootId}};
@@ -161,6 +162,8 @@ class ManagedPhone {
     const binding={serial,avd,bootId:boot.bootId},expectedPackage=installed?
       {hinge:'co.hinge.app',bumble:'com.bumble.app'}[this.platform]:'com.android.vending';
     const consumed=kind=>this.recoveryStore?.consumed?.(binding,kind)===true;
+    // Unknown receipt contents must stop even an ordinary initial app open.
+    if(installed&&this.platform==='hinge')consumed('bluetooth-crash');
     // A recovered launcher must not replay its uncertain target launch through
     // the ordinary, process-local initial-open path after host reconstruction.
     let launcherWaitSpent=installed&&consumed('pixel-launcher');
@@ -178,7 +181,8 @@ class ManagedPhone {
     const recoveryFor=state=>state.systemUi?{kind:'system-ui',marker:state.systemUi,method:'waitForManagedSystemUi',name:'Android System UI'}:
       installed&&state.pixelLauncher?{kind:'pixel-launcher',marker:state.pixelLauncher,method:'waitForManagedPixelLauncher',name:'Pixel Launcher'}:
       installed&&this.platform==='hinge'&&state.hingeAnr?{kind:'hinge-app',marker:state.hingeAnr,method:'waitForManagedHingeAnr',name:'Hinge'}:
-      installed&&this.platform==='bumble'&&state.bumbleAnr?{kind:'bumble-app',marker:state.bumbleAnr,method:'waitForManagedBumbleAnr',name:'Bumble'}:null;
+      installed&&this.platform==='bumble'&&state.bumbleAnr?{kind:'bumble-app',marker:state.bumbleAnr,method:'waitForManagedBumbleAnr',name:'Bumble'}:
+      installed&&this.platform==='hinge'&&state.bluetoothCrash?{kind:'bluetooth-crash',marker:state.bluetoothCrash,method:'closeManagedBluetoothCrash',name:'Android Bluetooth',action:'Close app'}:null;
     const recovery=recoveryFor(state);let attemptedKind=null;
     if(!state.ready&&recovery&&this.recoveryStore){
       let reserved=false;
@@ -190,7 +194,7 @@ class ManagedPhone {
       }catch(error){
         check();
         // A lost acknowledgment consumes the same durable attempt. A fresh
-        // observation may prove success; it can never authorize another Wait.
+        // observation may prove success; it can never authorize another input.
         if(!reserved||!['ANDROID_COMMAND_FAILED','ANDROID_COMMAND_TIMEOUT'].includes(error.code))throw error;
       }
       state=await this.device.managedStartupState(binding,expectedPackage,owned);check();
@@ -212,11 +216,11 @@ class ManagedPhone {
     const remaining=recoveryFor(state);
     if(!state.ready)return {ready:false,phase:'booting',serial,needsInstall:!installed,
       detail:remaining?(remaining.kind===attemptedKind?
-        remaining.name+' still needs attention. Its startup Wait will not be repeated on this boot.':'Waiting for '+remaining.name+' startup recovery.'):
+        remaining.name+' still needs attention. Its startup '+(remaining.action||'Wait')+' will not be repeated on this boot.':'Waiting for '+remaining.name+' startup recovery.'):
         'Waiting for the app to become visible. Check the phone if another dialog needs attention.'};
     return { ready: true, phase: target, serial, needsInstall: !installed,
       detail: installed ? 'Your app is open.' : 'Sign in to Google Play on this phone and install the app.' };
   }
 }
 
-module.exports = { phones, usesManagedPhone, ManagedPhone, knownSystemUiWait, knownHingeAnrWait, knownBumbleAnrWait, knownPixelLauncherWait, BootRecoveryStore };
+module.exports = { phones, usesManagedPhone, ManagedPhone, knownSystemUiWait, knownHingeAnrWait, knownBumbleAnrWait, knownPixelLauncherWait, knownBluetoothCrashClose, BootRecoveryStore };
