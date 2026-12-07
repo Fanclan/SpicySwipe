@@ -407,9 +407,9 @@ class MobileController{
   this.assert(t,valid);if(s.kind!=='empty')return s;
   return this.refreshKnownFeed(s,t,valid);
  }
- async refreshKnownFeed(s,t,valid,held=null,refreshOnly=false){
+ async refreshKnownFeed(s,t,valid,held=null,refreshOnly=false,terminal=null){
   this.assert(t,valid);
-  const loading=s.kind==='feedLoading'&&this.platform==='hinge'&&this.session.status==='running'&&this.isManagedPhone(this.binding)&&!this.draft;
+  const loading=s.kind==='feedLoading'&&this.platform==='hinge'&&(this.session.status==='running'||terminal?.())&&this.isManagedPhone(this.binding)&&!this.draft;
   const heldScreen=card=>this.exhaustedReview(t)===held&&(refreshOnly?this.refreshOnlyHeldScreen(card,held,t):this.heldInventoryScreen(card,held));
   const unidentifiedPhoto=this.refreshablePhotoForm(s);
   const supported=held?heldScreen(s):loading||s.kind==='empty'||this.resumableLike(s)||unidentifiedPhoto;
@@ -422,6 +422,7 @@ class MobileController{
    if(unidentifiedPhoto&&!this.refreshablePhotoForm(current))throw transientError('The blank photo form changed before refresh.','MOBILE_SCREEN_CHANGED');
    if(loading&&this.observedForeground!=='co.hinge.app')throw transientError('Discover left the foreground before refresh.','MOBILE_SCREEN_CHANGED');
    if(held&&(!heldScreen(current)||(refreshOnly&&current.recoveryChromeKey!==s.recoveryChromeKey)))throw transientError('The held Discover profile changed before refresh.','MOBILE_SCREEN_CHANGED');
+   if(terminal){await this.consent(t);this.assert(t,valid);}
   };
   await this.verifyBinding(t);await revalidate();
   // Reserve the cooldown durably before relaunch, including failed or interrupted attempts.
@@ -704,15 +705,15 @@ class MobileController{
    if(!r.remaining||!route(s)){r.state='spent';this.persist();return waiting;}
   }
  }
- async waitForDiscover(s,t,valid,sleep){
+ async waitForDiscover(s,t,valid,sleep,terminal=null){
   const session=this.session,epoch=session.epoch,runId=session.runId,pending=this.lastAction,avd=this.binding?.avd;
   const waiting={retryAfter:30000,phase:'waiting for Discover'};
   const repeat=this.loadingFeedRelaunched;
   // A pending Like gets one relaunch during a continuous blank episode. A clean,
   // managed, persistent session may check again after the shared five-minute cooldown.
   if(repeat&&(pending||!this.checkpointStore||!this.android.deviceIdentity))return waiting;
-  const owned=()=>valid()&&session.status==='running'&&session.epoch===epoch&&session.runId===runId&&
-   !session.timeExpired()&&!session.reachedProfileLimit(Math.max(session.count,this.reservedCount))&&
+  const owned=()=>valid()&&(terminal?terminal():session.status==='running'&&!session.timeExpired()&&!session.reachedProfileLimit(Math.max(session.count,this.reservedCount)))&&
+   session.epoch===epoch&&session.runId===runId&&
    (!repeat||session.count===this.reservedCount)&&
    this.isManagedPhone(this.binding)&&this.binding?.serial===t.serial&&this.binding.avd===avd&&
    this.lastAction===pending&&!this.draft&&!this.storageError;
@@ -722,8 +723,9 @@ class MobileController{
   try{
    const observed=await this.read(t);this.assert(t,valid);if(!owned())return waiting;
    if(this.observedForeground==='co.hinge.app'&&observed.kind===s.kind&&observed.screenKey===s.screenKey)
-    await this.refreshKnownFeed(s,t,owned);
+    await this.refreshKnownFeed(s,t,owned,null,false,terminal);
   }catch(error){
+   if(terminal&&(error.code==='MOBILE_STORAGE_FAILURE'||this.storageError))throw error;
    this.assert(t,valid);
    // A profile, Retry prompt or gate appeared during launcher lookup. Hand it
    // back to the ordinary worker without stopping the app or voting.
@@ -735,14 +737,15 @@ class MobileController{
   }
   return {retryAfter:1000,phase:this.lastAction?'verifying previous action':'checking next profile'};
  }
- async retryFeed(s,t,valid){
+ async retryFeed(s,t,valid,terminal=null){
   this.assert(t,valid);
   if(this.platform!=='hinge'||s.kind!=='feedError'||!s.controls.retry)throw transientError('A verified feed retry control is required.');
   const remaining=(this.nextFeedRetryAt||0)-this.session.now();
   if(remaining>0)return {retryAfter:remaining,phase:'waiting to reconnect'};
   await this.verifyBinding(t);await this.fresh(s,t,valid);this.assert(t,valid);
   this.nextFeedRetryAt=this.session.now()+30000;this.persist();
-  await this.tap(s,s.controls.retry,t,valid);await this.pauseFor(1000,t);this.assert(t,valid);
+  await this.tap(s,s.controls.retry,t,valid,terminal?async()=>{await this.consent(t);this.assert(t,terminal)}:null);
+  await this.pauseFor(1000,t);this.assert(t,valid);
   const after=await this.read(t);this.assert(t,valid);
   this.reason=after.kind==='feedError'?'Hinge could not load profiles. Retrying automatically.':'';
   return {retryAfter:after.kind==='feedError'?30000:1000,phase:after.kind==='feedError'?'waiting to reconnect':'checking next profile'};
@@ -758,12 +761,14 @@ class MobileController{
    s.photos?.length===1&&!s.prompts?.length&&photo.visual===null&&photo.visualSquare===null&&
    b?.width>=160&&b.height>0&&b.height<b.width;
  }
- async recoverFromHome(t,valid){
-  const waiting=this.lastAction?this.pendingWait():{retryAfter:30000,phase:'waiting for Hinge'};
-  if(this.session.status!=='running'||this.session.now()<this.nextHomeLaunchAt)return waiting;
-  const stillValid=()=>this.session.status==='running'&&this.isManagedPhone(this.binding)&&valid();
+ async recoverFromHome(t,valid,terminal=null){
+  const waiting=!terminal&&this.lastAction?this.pendingWait():{retryAfter:30000,phase:'waiting for Hinge'};
+  const active=()=>terminal?terminal():this.session.status==='running';
+  if(!active()||this.session.now()<this.nextHomeLaunchAt)return waiting;
+  const stillValid=()=>active()&&this.isManagedPhone(this.binding)&&valid();
   try{
    await this.verifyBinding(t);this.assert(t,stillValid);
+   if(terminal){await this.consent(t);this.assert(t,stillValid);}
    const reopened=await this.android.reopenFromHome(this.platform,{
     foreground:this.observedForeground,
     valid:()=>{try{this.assert(t,stillValid);return true}catch{return false}},
@@ -772,12 +777,39 @@ class MobileController{
    this.assert(t,stillValid);
    if(reopened)return {retryAfter:2000,phase:this.lastAction?'verifying previous action':'checking next profile'};
   }catch(error){
+   if(terminal&&(error.code==='MOBILE_STORAGE_FAILURE'||this.storageError))throw error;
    this.assert(t,stillValid);
    if(!transientRead.has(error.code))throw error;
    // Lost launcher acknowledgements are observed on the next session step.
    // Never escalate them to a feed force-stop or a device restart.
   }
   return waiting;
+ }
+ async recoverTerminalHinge(s,t,valid){
+  const session=this.session,pending=this.lastAction,limit=session.config.maxSwipes;
+  const eligible=()=>this.platform==='hinge'&&this.canVerifyAutomatically()&&this.isManagedPhone(this.binding)&&
+   this.binding?.serial===t.serial&&Boolean(this.binding.avd)&&session.completionReason==='limit'&&
+   Number.isSafeInteger(limit)&&limit>0&&session.count===limit&&this.reservedCount===limit&&this.config.swipe.maxSwipes===limit&&
+   this.lastAction===pending&&pending?.kind==='like'&&pending.issued===true&&pending.runId===session.runId&&pending.count===limit&&
+   pending.sessionEndsAt===session.endsAt&&(!pending.confirmation||pending.confirmation.issued===true)&&
+   this.verificationProgress?.runId===session.runId&&this.verificationProgress.count===limit-1&&
+   this.config.mode==='like'&&this.config.swipe.likeRatio===1&&session.config.likeRatio===1&&
+   this.config.swipe.allowBackground&&session.config.allowBackground&&!this.config.autoOpeners&&!this.config.autoSend&&!this.openerArmed&&!this.draft;
+  const home=s.kind==='blocked'&&['com.android.launcher3','com.google.android.apps.nexuslauncher'].includes(this.observedForeground);
+  if(!eligible()||(!home&&!['feedLoading','feedError'].includes(s.kind)))return false;
+  // Only this final issued action may borrow non-voting worker navigation. Keep
+  // the complete session and ledger exact while cooldown/relaunch receipts move.
+  const scope=()=>JSON.stringify([session.checkpoint(),this.reservedCount,this.config,this.binding,pending,this.verificationProgress,this.completionVerification]);
+  const expected=scope(),owned=()=>valid()&&eligible()&&scope()===expected;
+  this.assert(t,owned);
+  if(home){
+   const foreground=this.observedForeground;await this.fresh(s,t,owned);this.assert(t,owned);
+   if(this.observedForeground!==foreground)throw transientError('The original Home screen changed.','MOBILE_SCREEN_CHANGED');
+   await this.recoverFromHome(t,owned,owned);
+  }else if(s.kind==='feedLoading'){
+   await this.waitForDiscover(s,t,owned,async ms=>{await this.pauseFor(ms,t);this.assert(t,owned);return true},owned);
+  }else await this.retryFeed(s,t,owned,owned);
+  this.assert(t,owned);return true;
  }
  async sessionStep(c,valid,commit,sleep,t){
   // A manual Skip may have consumed the final slot while this worker was queued.
@@ -1121,7 +1153,7 @@ class MobileController{
   await this.act('like',t,current,commit,before);
   return {retryAfter:1000,phase:'checking next profile'};
  }
- async tap(expected,control,t,valid=()=>true){if(!control)throw Error(expected.reason||'This action has no supported control on the current screen.');await this.fresh(expected,t,valid);this.assert(t,valid);await this.android.tapControl(control.bounds,()=>{try{this.assert(t,valid);return true}catch{return false}});this.assert(t,valid)}
+ async tap(expected,control,t,valid=()=>true,beforeInput=null){if(!control)throw Error(expected.reason||'This action has no supported control on the current screen.');await this.fresh(expected,t,valid);if(beforeInput)await beforeInput();this.assert(t,valid);await this.android.tapControl(control.bounds,()=>{try{this.assert(t,valid);return true}catch{return false}});this.assert(t,valid)}
  async finalTap(control,t,valid=()=>true,commit=()=>{},kind){
   let issued=false;const action=this.lastAction;
   const onIssued=()=>{if(issued)return;issued=true;commit();if(kind!=='message')this.markActionIssued(action)};
@@ -1245,6 +1277,7 @@ class MobileController{
   // Observe the stalled original card again. No swipe, Like, or message is retried.
   const changeKey=observed=>observed.kind==='empty'?'empty':observed.kind==='profile'&&observed.identity&&observed.identity!==original.identity&&(observed.name!==original.name||(this.platform==='bumble'&&distinctBumbleProfile(original,observed)))?JSON.stringify([observed.identity,observed.name,observed.profileDiscriminator]):null;
   let current=await observe();
+  if(verification&&await this.recoverTerminalHinge(current,t,valid))return false;
   const unidentified=card=>card.kind==='profile'&&card.name&&card.name!==original.name&&!card.identity&&
    (card.photos||[]).every(p=>p.key&&p.bounds&&!p.like&&!p.text)&&!card.prompts?.length&&Boolean(card.reviewScrollSurface||this.identityWheelRoute(card))&&!card.controls?.composer&&!card.controls?.sendLike&&!card.composerText?.trim();
   if(this.platform==='hinge'&&this.loaded&&this.checkpointStore&&pending?.kind==='like'&&unidentified(current)&&
