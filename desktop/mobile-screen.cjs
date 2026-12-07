@@ -727,9 +727,10 @@ function clippedVideoClockParents(nodes,photoCard=null,reviewVideo=null,expanded
   const clock=timer.parent,card=clock?.parent,wrapper=card?.parent,viewport=wrapper?.parent;
   if(!inert(clock)||label(clock)||kids(clock).length!==1||!inert(card)||label(card)||!inert(wrapper)||label(wrapper)||
     kids(wrapper).length!==1||viewport?.a.class!=='android.view.View'||viewport.a.scrollable!=='true')continue;
-  const content=kids(card),five=expanded&&content.length===5,[body,overlay]=content,controls=content[five?3:2];
+  const content=kids(card),five=expanded&&content.length===5,four=expanded&&content.length===4,
+   [body,overlay]=content,controls=content[five||four?3:2];
   const parts=kids(body),[media,player]=parts,frame=kids(player)[0],texture=kids(frame)[0];
-  if((content.length!==3&&!five)||controls!==clock||body?.a.class!=='android.view.View'||!body.enabled||!body.visible||label(body)||
+  if((content.length!==3&&!five&&!four)||controls!==clock||body?.a.class!=='android.view.View'||!body.enabled||!body.visible||label(body)||
     body.a.clickable!=='true'||body.a.focusable!=='true'||['scrollable','long-clickable','focused','checkable','checked','selected','password'].some(k=>body.a[k]==='true')||
     !inert(overlay)||label(overlay)||kids(overlay).length||parts.length!==2||!inert(media)||kids(media).length||!/^Video prompt: \S/.test(label(media))||
     !(observedNativeWrapper(player,true)&&inert(player,player.a.class))||label(player)||kids(player).length!==1||!inert(frame,'android.widget.FrameLayout')||label(frame)||kids(frame).length!==1||
@@ -740,6 +741,22 @@ function clippedVideoClockParents(nodes,photoCard=null,reviewVideo=null,expanded
   if(!box||!port||!paint||box.width<160||box.y+box.height!==port.y+port.height||port.height<=box.height||
     ![body,wrapper,media].every(n=>sameBox(bounds(n),box))||!sameBox(bounds(frame),paint)||!sameBox(bounds(texture),paint)||
     paint.x!==box.x||paint.width!==box.width||paint.y>box.y||paint.y+paint.height<=box.y+box.height)continue;
+  if(four){
+   // This clipped native card exposes both shades and its clock, while its
+   // footer remains below Discover. Its separately owned named sibling is
+   // still required below; this only removes elapsed seconds from freshness.
+   const [,top,bottom]=content,scale=box.width/640,end=box.y+box.height,display=bounds(nodes[0]);
+   const rect=(n,x,y,width,height)=>sameBox(bounds(n),{x,y,width,height});
+   if(!inert(bottom)||label(bottom)||bottom.a.hint||bottom.a.editable==='true'||bottom.a['context-clickable']==='true'||
+      kids(bottom).length||content.some((n,i)=>n.a['drawing-order']!==String(i))||timer.a['drawing-order']!=='0'||
+      [timer,clock,card,wrapper,body,top,bottom,media,player,frame,texture].some(n=>n.a['resource-id'])||
+      !display||paint.y!==box.y-88*scale||paint.y+paint.height!==display.y+display.height||
+      end<=box.y+720*scale||end>box.y+824*scale||
+      !rect(top,box.x,box.y,box.width,240*scale)||
+      !rect(bottom,box.x,box.y+720*scale,box.width,end-(box.y+720*scale))||
+      !rect(clock,box.x+32*scale,box.y+8*scale,box.width-64*scale,96*scale)||
+      !rect(timer,box.x+box.width-95*scale,box.y+32*scale,63*scale,48*scale))continue;
+  }
   if(five){
    const [,top,bottom,,footer]=content,[left,right]=kids(footer),inner=kids(right)[0],button=kids(inner)[0];
    const scale=box.width/640,end=box.y+box.height,paintEnd=paint.y+paint.height;
@@ -775,7 +792,7 @@ function clippedVideoClockParents(nodes,photoCard=null,reviewVideo=null,expanded
   const belowReviewVideo=videoCard&&videoCard!==wrapper&&inert(videoCard)&&!label(videoCard)&&video&&
     video.x===box.x&&video.width===box.width&&video.y+video.height<=box.y&&(expanded||box.height<box.width)&&
     cover&&cover.x===box.x&&cover.y===box.y&&cover.width===box.width&&cover.height<=box.height;
-  if(five?!belowReviewVideo:!clipped&&!belowPhotoForm&&!belowReviewVideo)continue;
+  if(five||four?!belowReviewVideo:!clipped&&!belowPhotoForm&&!belowReviewVideo)continue;
   parents.push(clock);
  }
  return parents;
