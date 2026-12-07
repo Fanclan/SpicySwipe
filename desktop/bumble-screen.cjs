@@ -393,10 +393,10 @@ function composeReminderDismiss(nodes,visible,kind,{bounds,fullyVisible,label,co
   for(let i=3;i<rows.length;i+=2)benefits.push([rows[i],rows[i+1]]);
   let previous=-1;
   if(!benefits.every(([icon,copy])=>{
-   // The short native notice fits without scrolling. Its passive likes count
-   // accepts only 1..999999 with the matching singular/plural app wording.
-   const order=singleBenefit?(/^(?:1 person has|(?:[2-9]|[1-9]\d{1,5}) people have) liked you$/.test(copy.a.text)?0:undefined):
-    premiumChatReminder.test(copy.a.text)?0:premiumBenefitOrder.get(copy.a.text);
+   // The short native notice fits without scrolling. Its sole passive count
+   // can use the same bounded chat wording as the larger reminder, or likes.
+   const order=premiumChatReminder.test(copy.a.text)?0:
+    singleBenefit?(/^(?:1 person has|(?:[2-9]|[1-9]\d{1,5}) people have) liked you$/.test(copy.a.text)?0:undefined):premiumBenefitOrder.get(copy.a.text);
    if(order===undefined||order<=previous||!decoration(icon,'',true)||!text(copy,copy.a.text))return false;
    previous=order;return true;
   }))return null;

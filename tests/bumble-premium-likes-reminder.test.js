@@ -35,7 +35,7 @@ test('one-benefit reminder requires bounded counts, exact grammar and the observ
  for(const copy of ['0 people have liked you','-1 person has liked you','01 person has liked you','02 people have liked you',
   '1 people have liked you','2 person has liked you','1 person have liked you','2 people has liked you',
   '1000000 people have liked you','2.5 people have liked you','+2 people have liked you','2 people have liked you. Tap now',
-  'Someone likes you','Don’t forget to use your 2 Spotlights','You have 1 chat expiring soon. Go take a look!',
+  'Someone likes you','Don’t forget to use your 2 Spotlights','You have 0 chats expiring soon. Go take a look!',
   'You have 2 new Compliments to use'])blocked(attribute(16,'text',copy));
  for(const [index,key,value]of [
   [13,'text','You’ve got matches waiting'],[13,'text','A new offer'],[18,'text','Subscribe'],[18,'text','See matches'],

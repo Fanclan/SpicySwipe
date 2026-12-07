@@ -66,6 +66,13 @@ test('managed Bumble startup accepts the observed short Premium likes sheet usin
  assert.deepEqual(result,{ready:true,systemUi:null});assert.equal(f.dumps(),1);assert.equal(f.cleanups(),1);
 });
 
+test('managed Bumble startup accepts the observed single expiring-chat sheet without input',async t=>{
+ const f=fixture(t,{xml:fixtureXml('bumble-premium-single-chat.xml')});
+ assert.deepEqual(await f.run(),{ready:true,systemUi:null});
+ assert.equal(f.dumps(),1);assert.equal(f.cleanups(),1);
+ assert.equal(f.state.windowReads,2);assert.equal(f.state.bootReads,2);
+});
+
 test('PromoCard readiness rejects ambiguous, foreign, hidden and wrong-type native ownership before dumping',async t=>{
  const edits=[
   ['com.bumble.app/.ui.promocard.PromoCardActivity t80','com.bumble.app/.ui.main.AppMainActivity t80'],
