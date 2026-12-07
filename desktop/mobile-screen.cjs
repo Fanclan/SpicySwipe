@@ -682,7 +682,40 @@ function emptyNativeSheet(nodes){
   n.a.text===''&&n.a.hint===''&&['checkable','checked','focusable','focused','scrollable','long-clickable','password','selected'].every(k=>n.a[k]==='false')&&
   Object.keys(n.a).every(k=>allowed.has(k)));
 }
-function clippedVideoClockParents(nodes,photoCard=null,reviewVideo=null) {
+// A clipped named video may anchor its sibling's clock without being tall enough
+// to scroll. This observation-only proof never supplies a media/action target.
+function videoClockAnchor(nodes,name) {
+ const kids=n=>nodes.filter(child=>child.parent===n),box=bounds;
+ const inert=(n,type='android.view.View')=>n?.a.class===type&&n.enabled&&n.visible&&!clean(n.a.text)&&!n.a.hint&&
+  !['clickable','scrollable','long-clickable','focusable','focused','checkable','checked','selected','password','editable','context-clickable'].some(k=>n.a[k]==='true');
+ const blank=n=>inert(n)&&!label(n),same=(a,b)=>Boolean(a&&b&&a.a.bounds===b.a.bounds);
+ const matches=nodes.filter(n=>label(n)===name+"'s video");if(matches.length!==1)return null;
+ const [video]=matches,body=video.parent,card=body?.parent,wrapper=card?.parent,owner=wrapper?.parent;
+ const [title,content,actions]=kids(card),[media,player]=kids(body),frame=kids(player)[0],texture=kids(frame)[0];
+ const inner=kids(actions)[0],button=kids(inner)[0];
+ if(!inert(video)||kids(video).length||!blank(body)||!blank(card)||!blank(wrapper)||
+    owner?.a.class!=='android.view.View'||owner.a.scrollable!=='true'||kids(wrapper).length!==1||
+    kids(card).length!==3||content!==body||!blank(title)||kids(title).length||
+    kids(body).length!==2||media!==video||!observedNativeWrapper(player,true)||!inert(player,player.a.class)||label(player)||
+    kids(player).length!==1||!inert(frame,'android.widget.FrameLayout')||label(frame)||kids(frame).length!==1||
+    !inert(texture,'android.view.TextureView')||label(texture)||kids(texture).length||!same(player,frame)||!same(frame,texture)||
+    !blank(actions)||!blank(inner)||kids(actions).length!==1||kids(inner).length!==1||
+    button?.a.class!=='android.widget.Button'||!['Like video','Like video prompt'].includes(label(button))||
+    !button.enabled||!button.visible||button.a.clickable!=='true'||!['true','false'].includes(button.a.focusable)||kids(button).length||
+    clean(button.a.text)||button.a.hint||['scrollable','long-clickable','focused','checkable','checked','selected','password','editable','context-clickable'].some(k=>button.a[k]==='true')||
+    !same(video,body)||!same(body,card)||!fullyVisible(video))return null;
+ const v=box(video),outer=box(wrapper),port=box(owner),paint=box(player),heading=box(title),a=box(actions),i=box(inner),b=box(button);
+ if(!v||!outer||!port||!paint||!heading||!a||!i||!b||v.width<160)return null;
+ const scale=v.width/640,end=v.y+v.height,right=v.x+v.width;
+ if(v.y!==port.y||outer.x!==v.x||outer.width!==v.width||outer.y!==v.y-48*scale||outer.y+outer.height!==end||
+    heading.x!==v.x||heading.y!==outer.y||heading.width>v.width||heading.y+heading.height!==v.y||
+    paint.x!==v.x||paint.width!==v.width||paint.y>v.y||paint.y+paint.height<end||
+    a.x!==right-136*scale||a.width!==136*scale||a.y!==Math.max(outer.y,end-136*scale)||a.y+a.height!==end||
+    i.x!==a.x||i.width!==a.width||i.y!==Math.max(v.y,a.y)||i.y+i.height!==end||
+    b.x!==right-116*scale||b.width!==96*scale||b.y!==Math.max(outer.y,end-116*scale)||b.y+b.height!==end-20*scale)return null;
+ return video;
+}
+function clippedVideoClockParents(nodes,photoCard=null,reviewVideo=null,expanded=false) {
  const children=new Map();
  for(const n of nodes){if(!children.has(n.parent))children.set(n.parent,[]);children.get(n.parent).push(n)}
  const kids=n=>children.get(n)||[],inert=(n,type='android.view.View')=>n?.a.class===type&&n.enabled&&n.visible&&!clean(n.a.text)&&
@@ -694,16 +727,39 @@ function clippedVideoClockParents(nodes,photoCard=null,reviewVideo=null) {
   const clock=timer.parent,card=clock?.parent,wrapper=card?.parent,viewport=wrapper?.parent;
   if(!inert(clock)||label(clock)||kids(clock).length!==1||!inert(card)||label(card)||!inert(wrapper)||label(wrapper)||
     kids(wrapper).length!==1||viewport?.a.class!=='android.view.View'||viewport.a.scrollable!=='true')continue;
-  const [body,overlay,controls]=kids(card),parts=kids(body),[media,player]=parts,frame=kids(player)[0],texture=kids(frame)[0];
-  if(kids(card).length!==3||controls!==clock||body?.a.class!=='android.view.View'||!body.enabled||!body.visible||label(body)||
+  const content=kids(card),five=expanded&&content.length===5,[body,overlay]=content,controls=content[five?3:2];
+  const parts=kids(body),[media,player]=parts,frame=kids(player)[0],texture=kids(frame)[0];
+  if((content.length!==3&&!five)||controls!==clock||body?.a.class!=='android.view.View'||!body.enabled||!body.visible||label(body)||
     body.a.clickable!=='true'||body.a.focusable!=='true'||['scrollable','long-clickable','focused','checkable','checked','selected','password'].some(k=>body.a[k]==='true')||
     !inert(overlay)||label(overlay)||kids(overlay).length||parts.length!==2||!inert(media)||kids(media).length||!/^Video prompt: \S/.test(label(media))||
     !(observedNativeWrapper(player,true)&&inert(player,player.a.class))||label(player)||kids(player).length!==1||!inert(frame,'android.widget.FrameLayout')||label(frame)||kids(frame).length!==1||
     !inert(texture,'android.view.TextureView')||label(texture)||kids(texture).length)continue;
+  if(expanded&&[timer,clock,card,wrapper,body,overlay,media,player,frame,texture]
+    .some(n=>n.a.hint||n.a.editable==='true'||n.a['context-clickable']==='true'))continue;
   const box=bounds(card),port=bounds(viewport),paint=bounds(player),cover=bounds(overlay),selected=photoCard&&bounds(photoCard);
   if(!box||!port||!paint||box.width<160||box.y+box.height!==port.y+port.height||port.height<=box.height||
     ![body,wrapper,media].every(n=>sameBox(bounds(n),box))||!sameBox(bounds(frame),paint)||!sameBox(bounds(texture),paint)||
     paint.x!==box.x||paint.width!==box.width||paint.y>box.y||paint.y+paint.height<=box.y+box.height)continue;
+  if(five){
+   const [,top,bottom,,footer]=content,[left,right]=kids(footer),inner=kids(right)[0],button=kids(inner)[0];
+   const scale=box.width/640,end=box.y+box.height,paintEnd=paint.y+paint.height;
+   const rect=(n,x,y,width,height)=>sameBox(bounds(n),{x,y,width,height});
+   const blank=n=>inert(n)&&!label(n)&&!n.a.hint&&n.a.editable!=='true'&&n.a['context-clickable']!=='true';
+   const footerY=paintEnd-136*scale;
+   if(![top,bottom,footer,left,right,inner].every(blank)||kids(top).length||kids(bottom).length||kids(left).length||
+      kids(footer).length!==2||kids(right).length!==1||kids(inner).length!==1||
+      content.some((n,i)=>n.a['drawing-order']!==String(i))||
+      paint.y!==box.y||paint.height!==960*scale||
+      !rect(top,box.x,box.y,box.width,240*scale)||!rect(bottom,box.x,paintEnd-240*scale,box.width,end-(paintEnd-240*scale))||
+      !rect(clock,box.x+32*scale,box.y+8*scale,box.width-64*scale,96*scale)||
+      !rect(footer,box.x,footerY,box.width,end-footerY)||!rect(left,box.x,footerY,box.width-148*scale,end-footerY)||
+      !rect(right,box.x+box.width-136*scale,footerY,136*scale,end-footerY)||!sameBox(bounds(right),bounds(inner))||
+      button?.a.class!=='android.widget.Button'||label(button)!=='Like'||!button.enabled||!button.visible||
+      button.a.clickable!=='true'||button.a.focusable!=='true'||kids(button).length||button.a.hint||clean(button.a.text)||
+      ['scrollable','long-clickable','focused','checkable','checked','selected','password','editable','context-clickable'].some(k=>button.a[k]==='true')||
+      !rect(button,box.x+box.width-116*scale,footerY+20*scale,96*scale,end-footerY-20*scale)||
+      end-footerY<=20*scale||end-footerY>=116*scale)continue;
+  }
   const clipped=box.height<box.width/2&&sameBox(cover,box);
   // Opening the native photo form exposes more of the lower video, whose inert
   // overlay can be shorter than its card. Bind that timer to a separate sibling
@@ -717,9 +773,9 @@ function clippedVideoClockParents(nodes,photoCard=null,reviewVideo=null) {
   while(videoCard&&videoCard.parent!==viewport)videoCard=videoCard.parent;
   const video=reviewVideo&&bounds(reviewVideo);
   const belowReviewVideo=videoCard&&videoCard!==wrapper&&inert(videoCard)&&!label(videoCard)&&video&&
-    video.x===box.x&&video.width===box.width&&video.y+video.height<=box.y&&box.height<box.width&&
+    video.x===box.x&&video.width===box.width&&video.y+video.height<=box.y&&(expanded||box.height<box.width)&&
     cover&&cover.x===box.x&&cover.y===box.y&&cover.width===box.width&&cover.height<=box.height;
-  if(!clipped&&!belowPhotoForm&&!belowReviewVideo)continue;
+  if(five?!belowReviewVideo:!clipped&&!belowPhotoForm&&!belowReviewVideo)continue;
   parents.push(clock);
  }
  return parents;
@@ -957,6 +1013,10 @@ function readScreen(xml, { platform = 'hinge', foreground, photoIdentity, commen
  if(!result.identity&&!pictures.length&&!staticPrompts.length&&videos.length===1&&surfaces.review){
   for(const parent of clippedVideoClockParents(nodes,null,videos[0]))videoContainers.add(parent);
   result.screenKey=screenRevision();
+ }
+ if(!result.identity&&!pictures.length&&!staticPrompts.length&&surfaces.recoveryChromeKey){
+  const anchor=videoClockAnchor(visible,result.name);
+  if(anchor){for(const parent of clippedVideoClockParents(nodes,null,anchor,true))videoContainers.add(parent);result.screenKey=screenRevision();}
  }
  if(surfaces.recoveryChromeKey)result.recoveryChromeKey=surfaces.recoveryChromeKey;
  if(surfaces.recoveryDrag)result.recoveryDrag=surfaces.recoveryDrag;

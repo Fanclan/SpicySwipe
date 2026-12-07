@@ -1485,6 +1485,27 @@ class MobileController{
   const hint=this.rejectedPhoto;
   return hint&&sameSessionRun(this.session,hint.runId,hint.endsAt)&&hint.count===this.session.count&&hint.serial===t.serial&&hint.avd===(this.binding?.avd||null)?hint:null;
  }
+ resumablePendingProfile(s,t){
+  const run=this.session,pending=this.lastAction;
+  if(this.platform!=='hinge'||!this.loaded||!this.checkpointStore||this.shuttingDown||this.storageError||run.status!=='paused'||
+     !this.isManagedPhone(this.binding)||this.binding?.serial!==t.serial||!this.binding.avd||
+     !Number.isSafeInteger(run.count)||run.count<1||run.count!==this.reservedCount||run.timeExpired()||run.reachedProfileLimit()||
+     pending?.kind!=='like'||pending.issued!==true||!pending.identity||!pending.name||pending.runId!==run.runId||
+     pending.count!==run.count||pending.sessionEndsAt!==run.endsAt||(pending.confirmation&&pending.confirmation.issued!==true)||
+     this.verificationProgress?.runId!==run.runId||this.verificationProgress.count!==run.count-1||
+     this.config.mode!=='like'||this.config.swipe.likeRatio!==1||run.config.likeRatio!==1||
+     !isDeepStrictEqual(this.config.swipe,run.config)||!this.config.swipe.allowBackground||!run.config.allowBackground||
+     this.config.autoOpeners||this.config.autoSend||this.openerArmed||this.draft||this.selectedPhoto||this.selectedPrompt||this.reviewContext||this.skipOffer||
+     this.observedForeground!=='co.hinge.app'||s.kind!=='profile'||s.identity||!s.name||s.name===pending.name||
+     !/^[a-f0-9]{64}$/.test(s.recoveryChromeKey)||Object.values(s.controls||{}).some(Boolean)||s.composerText?.trim()||s.prompts?.length)return false;
+  // Native chrome permits observation, not a vote. Only defer endpoints already
+  // handled by the worker's bounded unidentified/route-less pending recovery.
+  const unidentified=(s.photos||[]).every(p=>p.key&&p.bounds&&!p.like&&!p.text)&&
+   this.config.swipe.scrollProfile&&Boolean(s.reviewScrollSurface||this.identityWheelRoute(s));
+  const noWheelRoute=!s.reviewWheelPoint||(s.reviewScrollFrame===null&&
+   ['x','y'].every(key=>Number.isInteger(s.reviewWheelPoint[key])&&s.reviewWheelPoint[key]>=24&&s.reviewWheelPoint[key]<=16360));
+  return unidentified||(!s.photos?.length&&!s.reviewScrollSurface&&noWheelRoute&&!s.recoveryDrag);
+ }
  heldReviewEndpoint(s,t){
   const hint=this.scopedPhotoRejection(t);
   if(!hint?.attempted||s.kind!=='profile'||!s.screenKey||!s.name||nameDigest(s.name)!==hint.nameDigest)return false;
@@ -1958,6 +1979,11 @@ class MobileController{
     if(alreadyRunning?.())return this.snapshot();
     if(session.status==='complete'&&this.lastAction)throw Error('The final action remains unconfirmed. Verify it before starting another run.');
     if(this.busy&&session.status==='running')throw Error('Session is already running.');
+    const pendingResume=guarded&&this.platform==='hinge'&&session.status==='paused'?this.lastAction:null;
+    const pendingResumeName=pendingResume?.name;
+    const pendingScope=()=>JSON.stringify([this.checkpoint(),this.reservedCount,this.resumeRevision,this.selectedPhoto,this.selectedPrompt,
+     this.reviewContext,this.draft,this.skipOffer,this.openerArmed]);
+    const beforePending=pendingResume?pendingScope():null;
     await this.consent(t);assertFreshStart();await this.verifyBinding(t);assertFreshStart();
     const resuming=['error','paused'].includes(session.status);
     if(session.status==='error')session.restore(this.checkpoint().session);
@@ -1968,11 +1994,16 @@ class MobileController{
     }
     let s=await this.read(t);assertFreshStart();
     if(this.platform==='hinge'&&s.kind==='accountLimit')throw Error(s.reason);
+    if(pendingResume&&(this.lastAction!==pendingResume||pendingScope()!==beforePending))
+     throw Error('The pending Like changed while preparing Resume. Read the paused session again.');
+    const deferPendingIdentity=Boolean(pendingResume&&s.kind==='profile'&&!s.identity&&s.name&&s.name!==pendingResumeName);
+    if(deferPendingIdentity&&!this.resumablePendingProfile(s,t))
+     throw Error('The pending Like or native profile is not safe to resume. Its original action remains protected.');
     if(this.platform==='bumble'){
      s=await this.dismissBumbleReminder(s,t,freshStartValid);assertFreshStart();
      if(!['profile','empty'].includes(s.kind))throw Error(s.reason||'Open Bumble People first.');
      if(this.config.mode!=='like')throw Error('Bumble comments are not verified. Choose plain Likes.');
-    }else if(!['empty','feedError'].includes(s.kind)&&!(s.kind==='feedLoading'&&this.isManagedPhone(this.binding))&&
+    }else if(!deferPendingIdentity&&!['empty','feedError'].includes(s.kind)&&!(s.kind==='feedLoading'&&this.isManagedPhone(this.binding))&&
              !this.resumableLike(s)&&!this.refreshablePhotoForm(s)&&!(resuming&&this.heldReviewEndpoint(s,t))){
      s=await this.identifyProfile(s,t,freshStartValid);assertFreshStart();this.supported(s,['profile']);
     }
