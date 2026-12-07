@@ -27,8 +27,13 @@ function currentBootGnssEvidence(sample){
    const pid=/^----- pid ([1-9]\d*) at /m.exec(process);
    if(!pid||!/^Cmd line: system_server\s*$/m.test(process))continue;
    const threads=process.split(/(?=^"[^"\n]+" (?:daemon )?prio=)/m);
-   if(!threads.some(thread=>thread.startsWith('"'+expectedThread+'" prio=')&&/^"[^"\n]+" prio=\d+ tid=\d+ Native\s*$/m.test(thread)&&
-     /at com\.android\.server\.location\.gnss\.hal\.GnssNative\.native_(?:init|stop|stop_sv_status_collection)\(Native method\)/.test(thread)))continue;
+   if(!threads.some(thread=>{
+    if(!thread.startsWith('"'+expectedThread+'" prio=')||!/^"[^"\n]+" prio=\d+ tid=\d+ Native\s*$/m.test(thread))return false;
+    return /at com\.android\.server\.location\.gnss\.hal\.GnssNative\.native_(?:init|stop|stop_sv_status_collection)\(Native method\)/.test(thread)||
+     (expectedThread==='main'&&/at com\.android\.server\.location\.gnss\.hal\.GnssNative\.native_class_init_once\(Native method\)/.test(thread)&&
+      /at com\.android\.server\.location\.gnss\.hal\.GnssNative\.initializeHal\(GnssNative\.java:\d+\)/.test(thread)&&
+      /at com\.android\.server\.location\.LocationManagerService\$Lifecycle\.onBootPhase\(LocationManagerService\.java:\d+\)/.test(thread));
+   }))continue;
    events.push({at,pid:pid[1],digest:digest(section)});break;
   }
  }

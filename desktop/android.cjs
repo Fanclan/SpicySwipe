@@ -12,6 +12,39 @@ const quote = value => "'" + value.replace(/'/g, "'\\''") + "'";
 const managedLaunchers = new Set(['com.google.android.apps.nexuslauncher','com.android.launcher3']);
 const pixelLauncherHome='com.google.android.apps.nexuslauncher/com.google.android.apps.nexuslauncher.NexusLauncherActivity';
 const componentPattern = /^([A-Za-z][A-Za-z0-9_.]*)\/(\.?[A-Za-z][A-Za-z0-9_.]*)$/;
+const watchdogLimit=1024*1024;
+function watchdogHeaders(text){
+  if(typeof text!=='string'||Buffer.byteLength(text)>watchdogLimit)return null;
+  const entries=[],seen=new Set();
+  for(const line of text.split(/\r?\n/).filter(line=>/^\d{4}-/.test(line))){
+    const match=/^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) system_server_watchdog \((?:compressed )?text, ([1-9]\d*) bytes\)$/.exec(line);
+    if(!match||seen.has(match[1])||!Number.isSafeInteger(Number(match[2])))return null;
+    const local=Date.parse(match[1].replace(' ','T')+'Z');
+    if(!Number.isFinite(local)||new Date(local).toISOString().slice(0,19).replace('T',' ')!==match[1])return null;
+    seen.add(match[1]);entries.push({header:line,stamp:match[1],local});
+  }
+  return entries;
+}
+async function boundedWatchdogReports(read,{deviceTimeMs,uptimeMs,offsetMinutes}){
+  const entries=watchdogHeaders(await read('dumpsys','dropbox','system_server_watchdog'));
+  if(!entries||!Number.isFinite(deviceTimeMs)||!Number.isFinite(uptimeMs)||uptimeMs<120000||
+     !Number.isInteger(offsetMinutes)||Math.abs(offsetMinutes)>840)return;
+  const recent=entries.filter(entry=>{
+    const at=entry.local-offsetMinutes*60000;
+    return at<=deviceTimeMs&&deviceTimeMs-at<=600000&&at>=deviceTimeMs-uptimeMs+5000;
+  }).sort((a,b)=>a.local-b.local).slice(-2);
+  let combined='';
+  for(const entry of recent){
+    const report=await read('dumpsys','dropbox','--print','system_server_watchdog',...entry.stamp.split(' '));
+    const headers=watchdogHeaders(report);
+    // Exact filters must return exactly the selected immutable entry. Android's
+    // stored-entry [[TRUNCATED]] tail is allowed; missing transport/end data is not.
+    if(headers?.length!==1||headers[0].header!==entry.header||!/(?:^|\n)End Data File\s*$/.test(report))return;
+    combined+=(combined?'\n':'')+report;
+    if(Buffer.byteLength(combined)>watchdogLimit)return;
+  }
+  return combined||undefined;
+}
 function normalizedComponent(value) {
   const match = componentPattern.exec(value || '');
   if (!match) return null;
@@ -243,7 +276,7 @@ class Android {
       }
     }catch(error){check();if(!['ANDROID_COMMAND_FAILED','ANDROID_COMMAND_TIMEOUT'].includes(error.code))throw error;}
     let watchdog;
-    if(diagnostics&&!responsive){try{watchdog=await read('dumpsys','dropbox','--print','system_server_watchdog')}catch(error){check();if(!['ANDROID_COMMAND_FAILED','ANDROID_COMMAND_TIMEOUT'].includes(error.code))throw error;}}
+    if(diagnostics&&!responsive){try{watchdog=await boundedWatchdogReports(read,{deviceTimeMs,uptimeMs,offsetMinutes})}catch(error){check();if(!['ANDROID_COMMAND_FAILED','ANDROID_COMMAND_TIMEOUT'].includes(error.code))throw error;}}
     const after=await read('cat','/proc/sys/kernel/random/boot_id'),afterPid=await read('pidof','system_server');check();
     if(after!==bootId)throw Object.assign(Error('Android rebooted during its framework probe.'),{code:'ANDROID_DEVICE_UNAVAILABLE'});
     if(afterPid!==systemServer)throw Object.assign(Error('Android restarted its framework during the probe.'),{code:'ANDROID_DEVICE_UNAVAILABLE'});

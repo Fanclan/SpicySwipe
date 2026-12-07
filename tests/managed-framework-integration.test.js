@@ -4,6 +4,8 @@ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const Android=require('../desktop/android.cjs'),Controller=require('../desktop/mobile-controller.cjs');
 const {phones,ManagedPhone}=require('../desktop/managed-phone.cjs');
 const boot='11111111-1111-4111-8111-111111111111';
+const diagnosticHeader='2026-12-06 11:04:29 system_server_watchdog (compressed text, 1000 bytes)';
+const diagnosticReport=diagnosticHeader+'\nprivate watchdog proof\nEnd Data File';
 const gate=()=>{let resolve;const promise=new Promise(r=>{resolve=r});return {promise,resolve}};
 async function controller(options={}){
  let saved,settings={sidebarConsentGiven:true,mobileConfig:{}},recoveries=0;
@@ -100,7 +102,8 @@ function android(t,{healthy=false,changedBoot=false,wrongAvd=false,windowOverrid
   else if(command.startsWith('shell uiautomator dump ')){if(!healthy)error=Object.assign(Error('framework unavailable'),{code:1});else value='UI hierarchy dumped';}
   else if(command.startsWith('shell cat /data/local/tmp/spicyswipe-framework-'))value='<?xml version="1.0"?><hierarchy rotation="0"></hierarchy>';
   else if(command.startsWith('shell rm -f /data/local/tmp/spicyswipe-framework-'))value='';
-  else if(command==='shell dumpsys dropbox --print system_server_watchdog')value='private watchdog proof';
+  else if(command==='shell dumpsys dropbox system_server_watchdog')value=diagnosticHeader;
+  else if(command==='shell dumpsys dropbox --print system_server_watchdog 2026-12-06 11:04:29')value=diagnosticReport;
   else if(command==='reboot')value='';else assert.fail('Unexpected native command: '+command);
   queueMicrotask(()=>callback(error,value,''));
  }});a.serial=phones.bumble.serial;return {a,calls,executables};
@@ -115,7 +118,7 @@ for(const platform of ['win32','linux'])test('framework probe uses the selected 
  }
 });
 test('framework probe distinguishes a live ADB transport from a failed hierarchy and retains boot scope',async t=>{
- const {a,calls}=android(t);assert.equal(typeof a.managedFrameworkProbe,'function');const result=await a.managedFrameworkProbe(phones.bumble,()=>true,{diagnostics:true});assert.equal(result.responsive,false);assert.equal(result.bootId,boot);assert.equal(result.systemServer,'600');assert.equal(result.uptimeMs,600120);assert.equal(result.watchdog,'private watchdog proof');assert.ok(!calls.some(args=>args.includes('reboot')||args.includes('input')||args.includes('kill')));
+ const {a,calls}=android(t);assert.equal(typeof a.managedFrameworkProbe,'function');const result=await a.managedFrameworkProbe(phones.bumble,()=>true,{diagnostics:true});assert.equal(result.responsive,false);assert.equal(result.bootId,boot);assert.equal(result.systemServer,'600');assert.equal(result.uptimeMs,600120);assert.equal(result.watchdog,diagnosticReport);assert.ok(!calls.some(args=>args.includes('reboot')||args.includes('input')||args.includes('kill')));
 });
 test('a healthy framework probe does not collect historical watchdog logs',async t=>{
  const {a,calls}=android(t,{healthy:true});assert.equal(typeof a.managedFrameworkProbe,'function');assert.equal((await a.managedFrameworkProbe(phones.bumble,()=>true,{diagnostics:true})).responsive,true);assert.ok(!calls.some(args=>args.includes('dropbox')));
