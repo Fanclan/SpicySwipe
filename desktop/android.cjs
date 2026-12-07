@@ -3,13 +3,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const childProcess = require('node:child_process');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHash } = require('node:crypto');
 
 const APPS = Object.freeze({ hinge: 'co.hinge.app', bumble: 'com.bumble.app' });
 const KEYS = Object.freeze({ Backspace: 67, Delete: 112, Enter: 66, Tab: 61, ArrowLeft: 21, ArrowRight: 22, ArrowUp: 19, ArrowDown: 20, Escape: 4, Home: 122, End: 123 });
 const PNG = Buffer.from('89504e470d0a1a0a', 'hex');
 const quote = value => "'" + value.replace(/'/g, "'\\''") + "'";
 const managedLaunchers = new Set(['com.google.android.apps.nexuslauncher','com.android.launcher3']);
+const pixelLauncherHome='com.google.android.apps.nexuslauncher/com.google.android.apps.nexuslauncher.NexusLauncherActivity';
 const componentPattern = /^([A-Za-z][A-Za-z0-9_.]*)\/(\.?[A-Za-z][A-Za-z0-9_.]*)$/;
 function normalizedComponent(value) {
   const match = componentPattern.exec(value || '');
@@ -57,6 +58,8 @@ function managedStartupWindow(output, expectedPackage) {
     one(/\bisOnScreen=(true|false)/g,'true')&&one(/\bisVisible=(true|false)/g,'true');
   if(visible&&one(/\bpackage=(\S+)/g,pkg)&&focusedHomeWindow(output,component)){
     if(pkg===expectedPackage)return {kind:'ready',key:JSON.stringify([focus[0],component])};
+    if(Object.values(APPS).includes(expectedPackage)&&component===pixelLauncherHome)
+      return {kind:'pixel-launcher-home',key:JSON.stringify([focus[0],component])};
     if(!managedLaunchers.has(pkg)&&!['android','com.android.systemui'].includes(pkg))
       return {kind:'attention',key:JSON.stringify([focus[0],component])};
   }
@@ -73,6 +76,9 @@ function managedStartupWindow(output, expectedPackage) {
     return {kind:'bumble-promo',key:JSON.stringify([focus[0],component,owners[0][1],attrs[0],...requested[0].slice(1)])};
   const systemError=visible&&one(/\bmOwnerUid=(\d+)/g,'1000')&&one(/\bpackage=(\S+)/g,'android')&&
     one(/\bty=([A-Z_]+)/g,'SYSTEM_ALERT')&&/^\s*pfl=.*\bSYSTEM_ERROR\b/m.test(block);
+  if(systemError&&Object.values(APPS).includes(expectedPackage)&&component===pixelLauncherHome&&
+     /^mCurrentFocus=Window\{[a-f\d]+ u0 Application Not Responding: com\.google\.android\.apps\.nexuslauncher\}$/i.test(focus[0]))
+    return {kind:'pixel-launcher',key:JSON.stringify([focus[0],component])};
   if(systemError&&expectedPackage==='co.hinge.app'&&component===normalizedComponent('co.hinge.app/.ui.AppActivity')&&
      /^mCurrentFocus=Window\{[a-f\d]+ u0 Application Not Responding: co\.hinge\.app\}$/i.test(focus[0]))
     return {kind:'hinge-app',key:JSON.stringify([focus[0],component])};
@@ -273,8 +279,8 @@ class Android {
     await owner.boot();
     const before=managedStartupWindow(await run(['dumpsys','window']),expectedPackage);
     if(!before)return unavailable;
-    let systemUi=null,hingeAnr=null;
-    if(['system-ui','hinge-app','bumble-promo'].includes(before.kind)){
+    let systemUi=null,hingeAnr=null,pixelLauncher=null;
+    if(['system-ui','hinge-app','pixel-launcher','bumble-promo'].includes(before.kind)){
       const dimensions=await this._dimensions(serial);check();
       const dumpPath='/data/local/tmp/spicyswipe-'+randomUUID()+'.xml';
       try{
@@ -293,8 +299,9 @@ class Android {
         }else{
           const parser=require('./managed-phone.cjs');
           if(before.kind==='hinge-app')hingeAnr=parser.knownHingeAnrWait(xml);
+          else if(before.kind==='pixel-launcher')pixelLauncher=parser.knownPixelLauncherWait(xml);
           else systemUi=parser.knownSystemUiWait(xml);
-          b=(hingeAnr||systemUi)?.wait;
+          b=(hingeAnr||systemUi||pixelLauncher)?.wait;
         }
         if(!b||!['x','y','width','height'].every(k=>Number.isInteger(b[k]))||b.x<0||b.y<0||b.width<=0||b.height<=0||
            b.x+b.width>dimensions.width||b.y+b.height>dimensions.height)return unavailable;
@@ -305,7 +312,9 @@ class Android {
     await owner.boot();check();
     const after=managedStartupWindow(await run(['dumpsys','window']),expectedPackage);
     if(!after||after.kind!==before.kind||after.key!==before.key)return unavailable;
-    return {ready:['ready','bumble-promo'].includes(before.kind),systemUi,...(hingeAnr?{hingeAnr}:{}),...(before.kind==='attention'?{attention:true}:{})};
+    return {ready:['ready','bumble-promo'].includes(before.kind),systemUi,...(hingeAnr?{hingeAnr}:{}),...(pixelLauncher?{pixelLauncher}:{}),
+      ...(before.kind==='pixel-launcher-home'?{launcherHome:{key:createHash('sha256').update(before.key).digest('hex')}}:{}),
+      ...(before.kind==='attention'?{attention:true}:{})};
   }
 
   async waitForManagedSystemUi(binding, expectedPackage, expectedKey, valid, reserve) {
@@ -334,6 +343,41 @@ class Android {
     if(reserve()!==true)return false;
     check();
     await this._guardedOn(serial,epoch,['shell','input','tap',String(Math.round(x+width/2)),String(Math.round(y+height/2))],()=>{check();return true});
+    return true;
+  }
+
+  async waitForManagedPixelLauncher(binding, expectedPackage, expectedKey, valid, reserve) {
+    if(!Object.values(APPS).includes(expectedPackage)||typeof reserve!=='function'||!/^[a-f\d]{64}$/.test(expectedKey||''))
+      throw Error('A current Pixel Launcher marker and durable reservation are required.');
+    const owner=this._managedStartupOwner(binding,expectedPackage,valid),{serial,epoch,check}=owner;
+    const observed=await this.managedStartupState(binding,expectedPackage,()=>{check();return true});check();
+    if(observed.ready||observed.pixelLauncher?.key!==expectedKey)return false;
+    const {x,y,width,height}=observed.pixelLauncher.wait;
+    if(reserve()!==true)return false;
+    check();
+    await this._guardedOn(serial,epoch,['shell','input','tap',String(Math.round(x+width/2)),String(Math.round(y+height/2))],()=>{check();return true});
+    return true;
+  }
+
+  async reopenAfterManagedLauncher(binding, expectedPackage, expectedKey, valid, reserve) {
+    if(!Object.values(APPS).includes(expectedPackage)||typeof reserve!=='function'||!/^[a-f\d]{64}$/.test(expectedKey||''))
+      throw Error('A current managed Home marker and durable reservation are required.');
+    const owner=this._managedStartupOwner(binding,expectedPackage,valid),{serial,epoch,check}=owner;
+    const run=args=>this._guardedOn(serial,epoch,['shell',...args],()=>{check();return true});
+    await owner.boot();
+    const resolve=['cmd','package','resolve-activity','--brief','--user','0','-a','android.intent.action.MAIN','-c'];
+    const home=resolvedComponent(await run([...resolve,'android.intent.category.HOME']),'com.google.android.apps.nexuslauncher');
+    if(normalizedComponent(home)!==pixelLauncherHome)return false;
+    const target=resolvedComponent(await run([...resolve,'android.intent.category.LAUNCHER',expectedPackage]),expectedPackage);
+    if(!target)return false;
+    // Resolve first, then prove the same boot and the visible canonical Home
+    // window again. Only the receipt and guarded launch follow the final read.
+    const observed=await this.managedStartupState(binding,expectedPackage,()=>{check();return true});check();
+    if(observed.ready||observed.launcherHome?.key!==expectedKey)return false;
+    if(reserve()!==true)return false;
+    check();
+    const output=await run(['am','start','--user','0','-a','android.intent.action.MAIN','-c','android.intent.category.LAUNCHER','-n',target]);
+    if(/error|exception/i.test(output))throw Error('Android could not reopen the managed app from Home.');
     return true;
   }
 

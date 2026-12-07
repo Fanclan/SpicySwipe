@@ -8,7 +8,7 @@ const phones = Object.freeze({
 
 // Parse only the observed Android startup dialogs. No app content, generic ANR,
 // extra action, or partial hierarchy is allowed to supply a Wait coordinate.
-function knownStartupAnrWait(xml,title){
+function knownStartupAnrWait(xml,title,titleHeight=54){
  if(typeof xml!=='string'||Buffer.byteLength(xml)>16384)return null;
  const source=xml.trim().replace(/^<\?xml\s+version=(["'])1\.0\1(?:\s+encoding=(["'])UTF-8\2)?(?:\s+standalone=(["'])(?:yes|no)\3)?\s*\?>/,'').trim();
  const root=/^<hierarchy\s+rotation="0"\s*>([\s\S]*)<\/hierarchy>$/.exec(source);
@@ -30,19 +30,21 @@ function knownStartupAnrWait(xml,title){
   if(nodes.length>12)return null;if(!tag[2])stack.push(nodes.length-1);rest=rest.slice(tag[0].length);
  }
  if(stack.length||nodes.length!==12)return null;
- const schema=[
-  [-1,'android.widget.FrameLayout','','',[-32,-32,684,392]],
-  [0,'android.widget.FrameLayout','','',[0,0,620,328]],
-  [1,'android.widget.FrameLayout','content','',[0,0,620,328]],
-  [2,'android.widget.LinearLayout','parentPanel','',[0,0,620,328]],
-  [3,'android.widget.LinearLayout','topPanel','',[0,0,620,90]],
-  [4,'android.widget.LinearLayout','title_template','',[0,0,620,90]],
-  [5,'android.widget.TextView','alertTitle',title,[48,36,524,54]],
-  [3,'android.widget.FrameLayout','customPanel','',[0,90,620,238]],
-  [7,'android.widget.FrameLayout','custom','',[0,90,620,238]],
-  [8,'android.widget.LinearLayout','','',[0,90,620,238]],
-  [9,'android.widget.Button','aerr_close','Close app',[0,120,620,96]],
-  [9,'android.widget.Button','aerr_wait','Wait',[0,216,620,96]]
+ // The captured Pixel Launcher title is 49px; the older two dialogs are 54px.
+ // Each public matcher chooses one exact geometry, never a height range.
+ const delta=titleHeight-54,schema=[
+  [-1,'android.widget.FrameLayout','','',[-32,-32,684,392+delta]],
+  [0,'android.widget.FrameLayout','','',[0,0,620,328+delta]],
+  [1,'android.widget.FrameLayout','content','',[0,0,620,328+delta]],
+  [2,'android.widget.LinearLayout','parentPanel','',[0,0,620,328+delta]],
+  [3,'android.widget.LinearLayout','topPanel','',[0,0,620,90+delta]],
+  [4,'android.widget.LinearLayout','title_template','',[0,0,620,90+delta]],
+  [5,'android.widget.TextView','alertTitle',title,[48,36,524,titleHeight]],
+  [3,'android.widget.FrameLayout','customPanel','',[0,90+delta,620,238]],
+  [7,'android.widget.FrameLayout','custom','',[0,90+delta,620,238]],
+  [8,'android.widget.LinearLayout','','',[0,90+delta,620,238]],
+  [9,'android.widget.Button','aerr_close','Close app',[0,120+delta,620,96]],
+  [9,'android.widget.Button','aerr_wait','Wait',[0,216+delta,620,96]]
  ];
  const frame=nodes[1].box,scale=frame.width/620;
  for(const [i,[parent,type,id,text,rect]]of schema.entries()){
@@ -57,22 +59,45 @@ function knownStartupAnrWait(xml,title){
 }
 function knownSystemUiWait(xml){return knownStartupAnrWait(xml,"System UI isn't responding");}
 function knownHingeAnrWait(xml){return knownStartupAnrWait(xml,"Hinge isn't responding");}
+function knownPixelLauncherWait(xml){return knownStartupAnrWait(xml,"Pixel Launcher isn't responding",49);}
 
 // A consumed receipt is never replaced or removed, even after an uncertain tap
 // or a partially failed write. Separate files make concurrent reservations safe.
 class BootRecoveryStore{
  constructor(directory){this.directory=directory;}
- reserve(binding,kind='system-ui'){
+ _scope(binding,kind){
   const platform=Object.keys(phones).find(p=>phones[p].serial===binding?.serial&&phones[p].avd===binding?.avd);
   if(!platform||typeof binding.bootId!=='string'||! /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(binding.bootId))
    throw Error('A current managed phone boot binding is required for startup recovery.');
-  if(!['system-ui','hinge-app'].includes(kind)||kind==='hinge-app'&&platform!=='hinge')
+  if(!['system-ui','hinge-app','pixel-launcher','pixel-launcher-open'].includes(kind)||kind==='hinge-app'&&platform!=='hinge')
    throw Error('The startup recovery scope must match the managed Hinge app or Android System UI.');
-  const file=path.join(this.directory,platform+(kind==='hinge-app'?'-app':'')+'-'+binding.bootId+'.json');let fd;
+  const suffix=kind==='system-ui'?'':kind==='hinge-app'?'-app':'-'+kind;
+  const metadata=kind==='system-ui'?{}:{kind,package:kind==='pixel-launcher'?'com.google.android.apps.nexuslauncher':
+    {hinge:'co.hinge.app',bumble:'com.bumble.app'}[platform]};
+  return {file:path.join(this.directory,platform+suffix+'-'+binding.bootId+'.json'),
+   receipt:{version:1,...metadata,serial:binding.serial,avd:binding.avd,bootId:binding.bootId}};
+ }
+ consumed(binding,kind){
+  const {file,receipt}=this._scope(binding,kind);let fd;
+  try{
+   let before;try{before=fs.lstatSync(file)}catch(error){if(error.code==='ENOENT')return false;throw error}
+   if(!before.isFile()||before.isSymbolicLink()||before.size>2048)throw Error('Invalid receipt');
+   fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0));
+   const opened=fs.fstatSync(fd);
+   if(!opened.isFile()||opened.dev!==before.dev||opened.ino!==before.ino||opened.size!==before.size||opened.mtimeMs!==before.mtimeMs)
+    throw Error('Changed receipt');
+   const saved=JSON.parse(fs.readFileSync(fd,'utf8'));
+   if(!saved||Object.keys(saved).length!==Object.keys(receipt).length||Object.keys(receipt).some(key=>saved[key]!==receipt[key]))throw Error('Invalid receipt');
+   return true;
+  }catch{throw Error('The managed phone startup recovery receipt could not be verified. Check local storage before continuing.');}
+  finally{if(fd!==undefined)fs.closeSync(fd)}
+ }
+ reserve(binding,kind='system-ui'){
+  const {file,receipt}=this._scope(binding,kind);let fd;
   try{
    fs.mkdirSync(this.directory,{recursive:true,mode:0o700});
    try{fd=fs.openSync(file,'wx',0o600)}catch(error){if(error.code==='EEXIST')return false;throw error}
-   fs.writeFileSync(fd,JSON.stringify({version:1,...(kind==='hinge-app'?{kind,package:'co.hinge.app'}:{}),serial:binding.serial,avd:binding.avd,bootId:binding.bootId}));
+   fs.writeFileSync(fd,JSON.stringify(receipt));
    fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;
    for(const directory of [this.directory,path.dirname(this.directory)]){
     const dir=fs.openSync(directory,'r');try{fs.fsyncSync(dir)}finally{fs.closeSync(dir)}
@@ -131,18 +156,25 @@ class ManagedPhone {
     const installed = await this.device.isAppInstalled(this.platform);
     check();
     const target = installed ? 'app' : 'store';
+    const binding={serial,avd,bootId:boot.bootId},expectedPackage=installed?
+      {hinge:'co.hinge.app',bumble:'com.bumble.app'}[this.platform]:'com.android.vending';
+    const consumed=kind=>this.recoveryStore?.consumed?.(binding,kind)===true;
+    // A recovered launcher must not replay its uncertain target launch through
+    // the ordinary, process-local initial-open path after host reconstruction.
+    let launcherWaitSpent=installed&&consumed('pixel-launcher');
+    const launcherOpenSpent=installed&&consumed('pixel-launcher-open');
+    if(launcherOpenSpent&&!launcherWaitSpent)throw Error('The managed phone startup recovery receipt is incomplete.');
     // Polling during Play sign-in must leave the current activity untouched.
-    if (this.opened?.bootId !== boot.bootId || this.opened?.target !== target) {
+    if (!launcherWaitSpent&&(this.opened?.bootId !== boot.bootId || this.opened?.target !== target)) {
       if (installed) await this.device.openApp(this.platform);
       else await this.device.openStore(this.platform);
       check();
       this.opened = { bootId: boot.bootId, target };
     }
-    const binding={serial,avd,bootId:boot.bootId},expectedPackage=installed?
-      {hinge:'co.hinge.app',bumble:'com.bumble.app'}[this.platform]:'com.android.vending';
     const owned=()=>isCurrent()&&this.device.serial===serial;
     let state=await this.device.managedStartupState(binding,expectedPackage,owned);check();
     const recoveryFor=state=>state.systemUi?{kind:'system-ui',marker:state.systemUi,method:'waitForManagedSystemUi',name:'Android System UI'}:
+      installed&&state.pixelLauncher?{kind:'pixel-launcher',marker:state.pixelLauncher,method:'waitForManagedPixelLauncher',name:'Pixel Launcher'}:
       installed&&this.platform==='hinge'&&state.hingeAnr?{kind:'hinge-app',marker:state.hingeAnr,method:'waitForManagedHingeAnr',name:'Hinge'}:null;
     const recovery=recoveryFor(state);let attemptedKind=null;
     if(!state.ready&&recovery&&this.recoveryStore){
@@ -160,6 +192,18 @@ class ManagedPhone {
       }
       state=await this.device.managedStartupState(binding,expectedPackage,owned);check();
     }
+    launcherWaitSpent=installed&&consumed('pixel-launcher');
+    if(!state.ready&&state.launcherHome&&launcherWaitSpent&&!launcherOpenSpent){
+      let reserved=false;
+      try{
+        await this.device.reopenAfterManagedLauncher(binding,expectedPackage,state.launcherHome.key,owned,()=>{
+          check();reserved=this.recoveryStore.reserve(binding,'pixel-launcher-open');return reserved;
+        });
+      }catch(error){
+        check();if(!reserved||!['ANDROID_COMMAND_FAILED','ANDROID_COMMAND_TIMEOUT'].includes(error.code))throw error;
+      }
+      state=await this.device.managedStartupState(binding,expectedPackage,owned);check();
+    }
     if(!state.ready&&state.attention===true)return {ready:false,previewReady:true,phase:'attention',serial,needsInstall:!installed,
       detail:'Check the phone to continue.'};
     const remaining=recoveryFor(state);
@@ -172,4 +216,4 @@ class ManagedPhone {
   }
 }
 
-module.exports = { phones, usesManagedPhone, ManagedPhone, knownSystemUiWait, knownHingeAnrWait, BootRecoveryStore };
+module.exports = { phones, usesManagedPhone, ManagedPhone, knownSystemUiWait, knownHingeAnrWait, knownPixelLauncherWait, BootRecoveryStore };
