@@ -20,7 +20,7 @@ async function setup(t,file,options={}){
  const settings=C.publicSettings(C.migrate({sidebarConsentGiven:true,swipeConfig:{maxSwipes:2,sessionMinutes:null,
   likeRatio:1,allowBackground:true,delaySeconds:3,browsePhotos:false,breaksEnabled:false,...options.config},
   messagingConfig:{autoSend:false,autoMessageOnMatch:false}}));
- settings.desktopDurableCheckpoint=true;
+ settings.desktopDurableCheckpoint=options.durable!==false;
  const waits=[];let runtime,clicks=0,now=Date.now();dom.window.Date.now=()=>now;
  const bridge={load:async()=>{const ticket=store.attach(id);revision=ticket.revision;return plain(ticket.checkpoint)},
   write:async(kind,cp)=>{
@@ -31,7 +31,9 @@ async function setup(t,file,options={}){
    if(revision!==previous)throw Error('Tinder control superseded the acknowledgment.');
    revision=ticket.revision;return ticket;
   },adopt:ticket=>{revision=ticket.revision}};
- dom.window.SSClient={rpc:async()=>settings,subscribe:()=>{},checkpoint:bridge};
+ const intervals=[];
+ if(options.captureIntervals)dom.window.setInterval=(callback,ms)=>{intervals.push({callback,ms});return intervals.length};
+ dom.window.SSClient={rpc:async(action,data)=>{await options.rpc?.(action,data);return settings},subscribe:()=>{},checkpoint:bridge};
  for(const f of ['shared/core.js','shared/session.js'])dom.window.eval(fs.readFileSync(f,'utf8'));
  const Original=dom.window.SSSession;
  dom.window.SSSession=class extends Original{constructor(args){super({...args,wait:()=>new Promise(resolve=>waits.push(resolve))});runtime=this}};
@@ -39,11 +41,15 @@ async function setup(t,file,options={}){
  const api=dom.window.SSTinder;
  dom.window.document.querySelector('button').onclick=()=>{clicks++;options.onClick?.(store,runtime)};
  await api.init();
- return {store,dom,api,waits,runtime,advance:ms=>now+=ms,clicks:()=>clicks,control:action=>{
+ return {store,dom,api,waits,runtime,intervals,advance:ms=>now+=ms,clicks:()=>clicks,control:action=>{
   const ticket=store.control(action);bridge.adopt(ticket);api.applyCheckpointControl(plain(ticket.checkpoint));return ticket;
  }};
 }
 async function step(x){assert.ok(x.waits.length);x.waits.shift()();await tick();await tick()}
+async function pollTerminal(x){
+ const timer=x.intervals.find(row=>row.ms===15000);assert.ok(timer);
+ timer.callback();await tick();await tick();
+}
 test('a timed run can start a fresh budget after the host deadline passes without pending input',async t=>{
  let now=Date.now();t.mock.method(Date,'now',()=>now);
  const file=directory(t),x=await setup(t,file,{config:{maxSwipes:null,sessionMinutes:1}});
@@ -102,6 +108,133 @@ test('final Tinder action stays pending on the same or missing card and verifies
  assert.equal(x.api.snapshot().verifiedCount,1);
  assert.equal(x.store.record.checkpoint.pendingAction,null);assert.equal(x.clicks(),1);
  await assert.rejects(x.api.request('verifyPending',{expectedRunId:'f'.repeat(32),expectedCount:1}),/changed/i);
+});
+test('automatic final Tinder verification survives activity logging failure after the issued checkpoint',async t=>{
+ let x,failedLogs=0;
+ x=await setup(t,directory(t),{config:{maxSwipes:1},captureIntervals:true,rpc:async(action,data)=>{
+  if(action==='record'&&data.kind==='like'){
+   assert.equal(x.store.record.checkpoint.pendingAction.stage,'issued');
+   assert.equal(x.store.record.checkpoint.session.status,'complete');
+   failedLogs++;throw Error('Activity storage unavailable');
+  }
+ }});
+ await x.api.request('start');await step(x);
+ assert.equal(failedLogs,1);assert.equal(x.clicks(),1);
+ assert.equal(x.api.snapshot().session.status,'complete');
+ assert.equal(x.api.snapshot().hasPendingAction,true);assert.equal(x.api.snapshot().completionVerified,false);
+ const timer=x.intervals.find(row=>row.ms===15000);
+ assert.ok(timer);
+ const poll=async()=>{timer.callback();await tick();await tick()};
+ await poll();x.advance(1000);await poll();
+ assert.equal(x.api.snapshot().verifiedCount,0,'the original card still cannot verify the Like');
+ x.dom.window.document.querySelector('article').dataset.userId='fixture-b';
+ await poll();assert.equal(x.api.snapshot().completionVerified,false);
+ x.advance(1000);await poll();
+ assert.equal(x.api.snapshot().completionVerified,true);assert.equal(x.api.snapshot().verifiedCount,1);
+ assert.equal(x.store.record.checkpoint.pendingAction,null);
+ assert.equal(x.store.record.checkpoint.verifiedThroughCount,1);
+ assert.equal(x.clicks(),1);assert.equal(failedLogs,1,'activity recording is not replayed');
+});
+test('nonfinal Tinder logging failure keeps verification ahead of the next vote in the original budget',async t=>{
+ const x=await setup(t,directory(t),{rpc:async(action,data)=>{
+  if(action==='record'&&data.kind==='like')throw Error('Activity storage unavailable');
+ }});
+ await x.api.request('start');const run=x.api.snapshot().session.runId;await step(x);
+ assert.equal(x.api.snapshot().session.status,'running');assert.equal(x.clicks(),1);
+ await step(x);await step(x);
+ assert.equal(x.clicks(),1,'a logging error cannot replay the pending vote');
+ assert.equal(x.api.snapshot().verifiedCount,0);
+ x.dom.window.document.querySelector('article').dataset.userId='fixture-b';
+ for(let i=0;i<2;i++)await step(x);
+ assert.equal(x.clicks(),1,'one successor observation cannot authorize another vote');
+ x.advance(1000);
+ for(let i=0;i<4&&x.clicks()<2;i++)await step(x);
+ assert.equal(x.clicks(),2);assert.equal(x.api.snapshot().verifiedCount,1);
+ assert.equal(x.api.snapshot().session.runId,run);assert.equal(x.api.snapshot().session.count,2);
+ assert.equal(x.store.record.checkpoint.session.count,2);
+ assert.equal(x.store.record.checkpoint.pendingAction.stage,'issued');
+});
+test('a delayed logging rejection cannot undo automatic verified completion at 1000',async t=>{
+ const file=directory(t),initial=await setup(t,file,{config:{maxSwipes:1000},captureIntervals:true});
+ await initial.api.request('start');
+ // Seed a validated prior run in this temporary test store, with 999 settled votes.
+ const record=plain(initial.store.record),run=record.checkpoint.session.runId;
+ record.checkpoint.session.count=999;record.checkpoint.verifiedThroughCount=999;
+ record.checkpoint.lastCard='["id","fixture-before-last"]';
+ initial.dom.window.close();fs.writeFileSync(file,JSON.stringify(record));
+ let rejectLog;
+ const x=await setup(t,file,{config:{maxSwipes:1000},captureIntervals:true,rpc:(action,data)=>{
+  if(action==='record'&&data.kind==='like')return new Promise((resolve,reject)=>{rejectLog=reject});
+ }});
+ assert.equal(x.api.snapshot().session.count,999);await step(x);assert.equal(typeof rejectLog,'function');
+ assert.equal(x.store.record.checkpoint.session.count,1000);assert.equal(x.clicks(),1);
+ x.dom.window.document.querySelector('article').dataset.userId='fixture-b';
+ await pollTerminal(x);x.advance(1000);await pollTerminal(x);
+ assert.equal(x.api.snapshot().completionVerified,true);
+ const proof=plain(x.store.record);
+ rejectLog(Error('Late activity acknowledgment failure'));await tick();await tick();
+ assert.equal(x.api.snapshot().session.status,'complete');assert.equal(x.api.snapshot().session.runId,run);
+ assert.equal(x.api.snapshot().verifiedCount,1000);assert.equal(x.api.snapshot().completionVerified,true);
+ assert.deepEqual(x.store.record,proof);x.advance(15000);await pollTerminal(x);
+ assert.equal(x.clicks(),1);assert.equal(x.api.snapshot().session.count,1000);
+});
+test('late Tinder logging rejection preserves Pause and Stop controls',async t=>{
+ for(const control of ['renderer-pause','renderer-stop','host-pause','host-stop'])await t.test(control,async t=>{
+  let rejectLog;
+  const x=await setup(t,directory(t),{config:{maxSwipes:1},captureIntervals:true,rpc:(action,data)=>{
+   if(action==='record'&&data.kind==='like')return new Promise((resolve,reject)=>{rejectLog=reject});
+  }});
+  await x.api.request('start');await step(x);assert.equal(typeof rejectLog,'function');
+  const [source,action]=control.split('-');
+  if(source==='host')x.control(action);else await x.api.request(action);
+  const before=plain(x.api.snapshot()),saved=plain(x.store.record);
+  rejectLog(Error('Late activity acknowledgment failure'));await tick();await tick();
+  assert.equal(x.api.snapshot().session.status,before.session.status);
+  assert.equal(x.api.snapshot().controlIntent,before.controlIntent);
+  x.dom.window.document.querySelector('article').dataset.userId='fixture-b';
+  await pollTerminal(x);x.advance(1000);await pollTerminal(x);
+  assert.deepEqual(x.store.record,saved);assert.equal(x.api.snapshot().hasPendingAction,true);
+  assert.equal(x.api.snapshot().completionVerified,false);assert.equal(x.clicks(),1);
+ });
+});
+test('issued checkpoint failures never enter the nonfatal Tinder activity logging path',async t=>{
+ for(const hook of ['beforeWrite','afterWrite'])await t.test(hook,async t=>{
+  let recorded=0;
+  const x=await setup(t,directory(t),{config:{maxSwipes:1},captureIntervals:true,
+   [hook]:kind=>{if(kind==='issued')throw Error('Issued checkpoint acknowledgment failed')},
+   rpc:(action,data)=>{if(action==='record'&&data.kind==='like')recorded++}
+  });
+  await x.api.request('start');await step(x);assert.equal(x.clicks(),1);assert.equal(recorded,0);
+  const saved=plain(x.store.record);
+  x.dom.window.document.querySelector('article').dataset.userId='fixture-b';
+  await pollTerminal(x);x.advance(1000);await pollTerminal(x);
+  assert.equal(x.api.snapshot().verifiedCount,0);assert.equal(x.api.snapshot().hasPendingAction,true);
+  assert.equal(x.api.snapshot().completionVerified,false);assert.match(x.api.snapshot().reason,/checkpoint acknowledgment failed/);
+  assert.deepEqual(x.store.record,saved);assert.equal(x.clicks(),1);
+ });
+});
+test('a logging rejection cannot hide a final Tinder verification checkpoint failure',async t=>{
+ let rejectLog;
+ const x=await setup(t,directory(t),{config:{maxSwipes:1},captureIntervals:true,
+  beforeWrite:kind=>{if(kind==='verify')throw Error('Verification checkpoint failed')},
+  rpc:(action,data)=>{if(action==='record'&&data.kind==='like')return new Promise((resolve,reject)=>{rejectLog=reject})}
+ });
+ await x.api.request('start');await step(x);
+ x.dom.window.document.querySelector('article').dataset.userId='fixture-b';
+ await pollTerminal(x);x.advance(1000);await pollTerminal(x);
+ const saved=plain(x.store.record);
+ rejectLog(Error('Late activity acknowledgment failure'));await tick();await tick();
+ assert.equal(x.api.snapshot().completionVerified,false);assert.equal(x.api.snapshot().verifiedCount,0);
+ assert.equal(x.api.snapshot().hasPendingAction,true);assert.match(x.api.snapshot().reason,/Verification checkpoint failed/);
+ assert.deepEqual(x.store.record,saved);assert.equal(x.clicks(),1);
+});
+test('nondurable Tinder logging failures retain their existing error behavior',async t=>{
+ const x=await setup(t,directory(t),{config:{maxSwipes:1},durable:false,rpc:(action,data)=>{
+  if(action==='record'&&data.kind==='like')throw Error('Activity storage unavailable');
+ }});
+ await x.api.request('start');await step(x);
+ assert.equal(x.api.snapshot().session.status,'error');assert.equal(x.api.snapshot().session.count,1);
+ assert.equal(x.api.snapshot().completionVerified,null);assert.equal(x.store.record,null);assert.equal(x.clicks(),1);
 });
 test('Pause at the Tinder cap reports its durable control intent without losing the pending action',async t=>{
  const x=await setup(t,directory(t),{config:{maxSwipes:1}});

@@ -326,6 +326,7 @@
     if(!await check())return;
     const decision=Math.random()<config.likeRatio?'like':'pass';
     const button=swipeButton(decision);if(!button)throw new Error('No available swipe control. Check for a dialog, an empty queue, or your like limit.');
+    let savedAction=null;
     if(durable){
       const epoch=session.epoch,control=checkpointControl;
       pendingAction={runId:session.runId,key:identity.key,stage:'reserved',at:Date.now()};
@@ -344,9 +345,24 @@
       }
       button.click();commit();
       pendingAction={...pendingAction,stage:'issued'};
+      const issued={action:pendingAction,runId:session.runId,count:reservedCount,epoch,control};
       await persistCheckpoint('issued');
+      savedAction=issued;
     }else{button.click();lastCard=identity.key;commit()}
-    await rpc('record',{kind:decision,detail:decision==='like'?'Like submitted to Tinder':'Pass submitted to Tinder'});
+    try{await rpc('record',{kind:decision,detail:decision==='like'?'Like submitted to Tinder':'Pass submitted to Tinder'})}
+    catch(error){
+      // Activity analytics are not the action ledger. A rejected log write must
+      // not strand an acknowledged vote; its ordinary verification still gates
+      // every later vote. Do not retry a log whose acknowledgment may be lost.
+      const owned=savedAction&&!checkpointError&&session.runId===savedAction.runId&&
+        session.epoch===savedAction.epoch&&checkpointControl===savedAction.control&&
+        session.count===savedAction.count&&reservedCount===savedAction.count;
+      const pending=owned&&pendingAction===savedAction.action&&pendingAction.stage==='issued'&&
+        verifiedThroughCount===savedAction.count-1;
+      const verified=owned&&pendingAction===null&&verifiedThroughCount===savedAction.count;
+      if(!pending&&!verified)throw error;
+      if(pending){pendingReason='The Tinder action was saved, but its activity log could not be written. Verification is still required.';notify()}
+    }
   },changed:s=>{notify();if(s.status==='error')rpc('record',{kind:'error',detail:s.error}).catch(()=>{})}});
   function reloadCheckpoint(){return {session:session.checkpoint(),lastCard,nextFeedRefreshAt}}
   function prepareEmptyRefresh(runId){
