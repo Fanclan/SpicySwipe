@@ -846,7 +846,26 @@ function clippedVideoClockParents(nodes,photoCard=null,reviewVideo=null,expanded
   const box=bounds(card),port=bounds(viewport),paint=bounds(player),cover=bounds(overlay),selected=photoCard&&bounds(photoCard);
   if(!box||!port||!paint||box.width<160||box.y+box.height!==port.y+port.height||port.height<=box.height||
     ![body,wrapper,media].every(n=>sameBox(bounds(n),box))||!sameBox(bounds(frame),paint)||!sameBox(bounds(texture),paint)||
-    paint.x!==box.x||paint.width!==box.width||paint.y>box.y||paint.y+paint.height<=box.y+box.height)continue;
+    paint.y>box.y||paint.y+paint.height<=box.y+box.height)continue;
+  if(paint.x!==box.x||paint.width!==box.width){
+   // The captured three-child player paints across the display while its media,
+   // shade and clock remain clipped to the native card. Admit only that exact
+   // geometry; only elapsed seconds are normalized, never paint or action bounds.
+   const display=bounds(nodes[0]),scale=box.width/640,end=box.y+box.height;
+   const rect=(n,x,y,width,height)=>sameBox(bounds(n),{x,y,width,height});
+   const subtree=[wrapper,card,body,media,player,frame,texture,overlay,clock,timer];
+   if(content.length!==3||box.height>=box.width/2||!sameBox(cover,box)||!display||
+      !viewport.enabled||!fullyVisible(viewport)||viewport.a.clickable!=='false'||
+      ['long-clickable','focusable','focused','checkable','checked','selected','password','editable','context-clickable'].some(k=>viewport.a[k]==='true')||
+      viewport.a.hint||clean(viewport.a.text)||label(viewport)||viewport.a['resource-id']||
+      port.x!==display.x||port.width!==display.width||end!==display.y+display.height-168*scale||
+      box.x!==display.x+40*scale||box.x+box.width!==display.x+display.width-40*scale||
+      paint.x!==display.x||paint.width!==display.width||paint.y!==box.y||paint.y+paint.height!==display.y+display.height||
+      !rect(clock,box.x+32*scale,box.y+8*scale,box.width-64*scale,Math.min(96*scale,box.height-8*scale))||
+      !rect(timer,box.x+box.width-95*scale,box.y+32*scale,63*scale,48*scale)||
+      subtree.some(n=>n.a.hint||n.a.editable==='true'||n.a['context-clickable']==='true'||n.a['resource-id'])||
+      subtree.some((n,i)=>n.a['drawing-order']!==['1','0','0','0','2','1','1','1','2','0'][i]))continue;
+  }
   if(four){
    // This clipped native card exposes both shades and its clock, while its
    // footer remains below Discover. Its separately owned named sibling is
