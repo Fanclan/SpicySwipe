@@ -82,6 +82,9 @@ function managedStartupWindow(output, expectedPackage) {
   if(systemError&&expectedPackage==='co.hinge.app'&&component===normalizedComponent('co.hinge.app/.ui.AppActivity')&&
      /^mCurrentFocus=Window\{[a-f\d]+ u0 Application Not Responding: co\.hinge\.app\}$/i.test(focus[0]))
     return {kind:'hinge-app',key:JSON.stringify([focus[0],component])};
+  if(systemError&&expectedPackage==='com.bumble.app'&&component===normalizedComponent('com.bumble.app/.ui.main.AppMainActivity')&&
+     /^mCurrentFocus=Window\{[a-f\d]+ u0 Application Not Responding: com\.bumble\.app\}$/i.test(focus[0]))
+    return {kind:'bumble-app',key:JSON.stringify([focus[0],component])};
   if(!systemError||(pkg!==expectedPackage&&!managedLaunchers.has(pkg))||
      !/^mCurrentFocus=Window\{[a-f\d]+ u0 Application Not Responding: com\.android\.systemui\}$/i.test(focus[0]))return null;
   return {kind:'system-ui',key:JSON.stringify([focus[0],component])};
@@ -279,8 +282,8 @@ class Android {
     await owner.boot();
     const before=managedStartupWindow(await run(['dumpsys','window']),expectedPackage);
     if(!before)return unavailable;
-    let systemUi=null,hingeAnr=null,pixelLauncher=null;
-    if(['system-ui','hinge-app','pixel-launcher','bumble-promo'].includes(before.kind)){
+    let systemUi=null,hingeAnr=null,bumbleAnr=null,pixelLauncher=null;
+    if(['system-ui','hinge-app','bumble-app','pixel-launcher','bumble-promo'].includes(before.kind)){
       const dimensions=await this._dimensions(serial);check();
       const dumpPath='/data/local/tmp/spicyswipe-'+randomUUID()+'.xml';
       try{
@@ -299,9 +302,10 @@ class Android {
         }else{
           const parser=require('./managed-phone.cjs');
           if(before.kind==='hinge-app')hingeAnr=parser.knownHingeAnrWait(xml);
+          else if(before.kind==='bumble-app')bumbleAnr=parser.knownBumbleAnrWait(xml);
           else if(before.kind==='pixel-launcher')pixelLauncher=parser.knownPixelLauncherWait(xml);
           else systemUi=parser.knownSystemUiWait(xml);
-          b=(hingeAnr||systemUi||pixelLauncher)?.wait;
+          b=(hingeAnr||bumbleAnr||systemUi||pixelLauncher)?.wait;
         }
         if(!b||!['x','y','width','height'].every(k=>Number.isInteger(b[k]))||b.x<0||b.y<0||b.width<=0||b.height<=0||
            b.x+b.width>dimensions.width||b.y+b.height>dimensions.height)return unavailable;
@@ -312,7 +316,7 @@ class Android {
     await owner.boot();check();
     const after=managedStartupWindow(await run(['dumpsys','window']),expectedPackage);
     if(!after||after.kind!==before.kind||after.key!==before.key)return unavailable;
-    return {ready:['ready','bumble-promo'].includes(before.kind),systemUi,...(hingeAnr?{hingeAnr}:{}),...(pixelLauncher?{pixelLauncher}:{}),
+    return {ready:['ready','bumble-promo'].includes(before.kind),systemUi,...(hingeAnr?{hingeAnr}:{}),...(bumbleAnr?{bumbleAnr}:{}),...(pixelLauncher?{pixelLauncher}:{}),
       ...(before.kind==='pixel-launcher-home'?{launcherHome:{key:createHash('sha256').update(before.key).digest('hex')}}:{}),
       ...(before.kind==='attention'?{attention:true}:{})};
   }
@@ -340,6 +344,21 @@ class Android {
     const {x,y,width,height}=observed.hingeAnr.wait;
     // The final window read follows boot verification. No asynchronous work may
     // intervene between the synchronous receipt and this one guarded Wait tap.
+    if(reserve()!==true)return false;
+    check();
+    await this._guardedOn(serial,epoch,['shell','input','tap',String(Math.round(x+width/2)),String(Math.round(y+height/2))],()=>{check();return true});
+    return true;
+  }
+
+  async waitForManagedBumbleAnr(binding, expectedPackage, expectedKey, valid, reserve) {
+    if(expectedPackage!=='com.bumble.app'||typeof reserve!=='function'||!/^[a-f\d]{64}$/.test(expectedKey||''))
+      throw Error('A current Bumble app marker and durable reservation are required.');
+    const owner=this._managedStartupOwner(binding,expectedPackage,valid),{serial,epoch,check}=owner;
+    const observed=await this.managedStartupState(binding,expectedPackage,()=>{check();return true});check();
+    if(observed.ready||observed.bumbleAnr?.key!==expectedKey)return false;
+    const {x,y,width,height}=observed.bumbleAnr.wait;
+    // Reserve synchronously after the final boot/window observation. A lost
+    // acknowledgment can be observed, but this per-boot Wait cannot be replayed.
     if(reserve()!==true)return false;
     check();
     await this._guardedOn(serial,epoch,['shell','input','tap',String(Math.round(x+width/2)),String(Math.round(y+height/2))],()=>{check();return true});

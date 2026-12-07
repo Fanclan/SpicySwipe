@@ -243,6 +243,109 @@ function nativeVoiceWheel(visible,owner,display,kids,behindDiscover){
  }
  return landmarks.length>=2?{point,landmarks}:null;
 }
+// This native video has no safe touch path. Its left gutter belongs directly
+// to Discover, outside both clickable video and floating controls. Keep this
+// proof separate from ordinary review routes: only an issued pending Like may
+// use it, and two independent reported full-size boxes must measure each move.
+function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,skip) {
+ if(!/^[a-f0-9]{64}$/.test(chromeKey||''))return null;
+ const forbidden=['long-clickable','scrollable','focused','checkable','checked','selected','password','editable','context-clickable'];
+ const cleanNode=n=>n?.enabled&&n.visible&&n.a.package===PACKAGE&&!n.a['resource-id']&&!n.a.hint&&!clean(n.a.text)&&
+  !forbidden.some(key=>n.a[key]==='true');
+ const inert=(n,type='android.view.View')=>cleanNode(n)&&n.a.class===type&&n.a.clickable==='false'&&n.a.focusable==='false';
+ const blank=n=>inert(n)&&!label(n);
+ const same=(a,b)=>Boolean(a&&b&&bounds(a)&&a.a.bounds===b.a.bounds);
+ const rect=(n,x,y,width,height)=>{const b=bounds(n);return b&&b.x===x&&b.y===y&&b.width===width&&b.height===height;};
+ const prompts=visible.filter(n=>/^Video prompt: \S/.test(label(n)));
+ if(prompts.length!==1)return null;
+ const [media]=prompts,body=media.parent,card=body?.parent,wrapper=card?.parent;
+ const parts=kids(card),noClock=[3,4].includes(parts.length)&&kids(parts.at(-1)).length===2;
+ const [content]=parts,top=noClock&&parts.length===3?null:parts[1],bottom=parts[top?2:1],
+  clock=noClock?null:parts[3],footer=noClock?parts.at(-1):parts[4];
+ const [source,player]=kids(body),frame=kids(player)[0],texture=kids(frame)[0],timer=kids(clock)[0],five=parts.length===5;
+ if((parts.length!==4&&!five&&!noClock)||content!==body||source!==media||wrapper?.parent!==owner||
+    !blank(wrapper)||kids(wrapper).length!==1||!blank(card)||
+    !cleanNode(body)||body.a.class!=='android.view.View'||body.a.clickable!=='true'||body.a.focusable!=='true'||label(body)||
+    kids(body).length!==2||!inert(media)||kids(media).length||
+    !inert(player,'y2m')||label(player)||kids(player).length!==1||
+    !inert(frame,'android.widget.FrameLayout')||label(frame)||kids(frame).length!==1||
+    !inert(texture,'android.view.TextureView')||label(texture)||kids(texture).length||
+    (top&&(!blank(top)||kids(top).length))||!blank(bottom)||kids(bottom).length||
+    (!noClock&&(!blank(clock)||kids(clock).length!==1||!inert(timer)||kids(timer).length||
+     !/^Elapsed time: \d+ seconds?$/.test(label(timer))||timer.a['drawing-order']!=='0'))||
+    parts.some((n,i)=>n.a['drawing-order']!==String(i))||
+    media.a['drawing-order']!=='0'||player.a['drawing-order']!=='3'||frame.a['drawing-order']!=='1'||texture.a['drawing-order']!=='1'||
+    ![wrapper,body].every(n=>same(n,card))||!same(player,frame)||!same(frame,texture))return null;
+ const box=bounds(card),viewport=bounds(owner),paint=bounds(player);
+ if(!box||!viewport||!paint||box.width<160)return null;
+ const scale=box.width/640,end=box.y+box.height;
+ const full=five&&box.height===960*scale&&end<=viewport.y+viewport.height;
+ // The paired native capture establishes this portrait player's1137px height,
+ // its88px overflow above the card, and the full136px footer after scrolling.
+ // The media label is clipped to Discover even when its card keeps raw bounds.
+ if(box.x!==viewport.x+40*scale||box.x+box.width!==viewport.x+viewport.width-40*scale||
+    (!full&&!noClock&&(box.y<=viewport.y||end!==viewport.y+viewport.height))||box.y<display.y||
+    !rect(media,box.x,Math.max(box.y,viewport.y),box.width,end-Math.max(box.y,viewport.y))||
+    paint.x!==box.x||paint.width!==box.width)return null;
+ if(noClock){
+  // The second captured move clips the native paint at the display and the
+  // wrappers48px above Discover. Only the full bottom shade/footer measure
+  // further motion. A missing top shade is allowed solely after its entire
+  // reported range has crossed that clipping edge; no rectangle is invented.
+  const topEnd=end-720*scale;
+  if(box.y!==viewport.y-48*scale||end>=viewport.y+viewport.height||
+     paint.y!==display.y||paint.y+paint.height!==end+89*scale||
+     !rect(bottom,box.x,end-240*scale,box.width,240*scale)||
+     (top?topEnd<=box.y||topEnd-box.y>240*scale||!rect(top,box.x,box.y,box.width,topEnd-box.y):topEnd>box.y))return null;
+ }else if(paint.y!==box.y-88*scale||paint.y+paint.height!==Math.min(paint.y+1137*scale,display.y+display.height)||
+    !rect(top,box.x,box.y,box.width,240*scale)||
+    !rect(bottom,box.x,box.y+720*scale,box.width,end-(box.y+720*scale))||
+    !rect(clock,box.x+32*scale,box.y+8*scale,box.width-64*scale,96*scale)||
+    !rect(timer,box.x+545*scale,box.y+32*scale,63*scale,48*scale))return null;
+ if(five||noClock){
+  const [left,right]=kids(footer),inner=kids(right)[0],button=kids(inner)[0],y=noClock?end-136*scale:box.y+824*scale,height=end-y;
+  if(![footer,left,right,inner].every(blank)||kids(footer).length!==2||kids(left).length||kids(right).length!==1||kids(inner).length!==1||
+     !cleanNode(button)||button.a.class!=='android.widget.Button'||label(button)!=='Like'||
+     button.a.clickable!=='true'||button.a.focusable!=='true'||kids(button).length||
+     footer.a['drawing-order']!==String(parts.length-1)||left.a['drawing-order']!=='0'||right.a['drawing-order']!=='1'||
+     inner.a['drawing-order']!=='0'||button.a['drawing-order']!=='0'||
+     height<=20*scale||height>136*scale||
+     !rect(footer,box.x,y,box.width,height)||!rect(left,box.x,y,492*scale,height)||
+     !rect(right,box.x+504*scale,y,136*scale,height)||!same(right,inner)||
+     !rect(button,box.x+524*scale,y+20*scale,96*scale,Math.min(96*scale,height-20*scale)))return null;
+ }else if(box.height<=720*scale||box.height>824*scale)return null;
+ const anchor=videoClockAnchor(visible,label(skip).slice(5));
+ let named=anchor;while(named&&named.parent!==owner)named=named.parent;
+ const heading=anchor&&bounds(anchor);
+ const anchored=anchor&&named&&named!==wrapper&&heading&&heading.x===box.x&&heading.width===box.width&&heading.y+heading.height<=box.y;
+ // The actual next viewport has no named sibling. Its complete visible owner
+ // starts with this proved native panel; an unexplained or mismatched upper
+ // card cannot substitute for the former anchor.
+ if(!anchored&&((!full&&!noClock)||visible.some(n=>label(n).endsWith("'s video"))||kids(owner).some(n=>n!==wrapper&&(!bounds(n)||bounds(n).y<end))))return null;
+ const point={x:display.x+24,y:Math.floor((viewport.y+viewport.y+viewport.height)/2)},margin=12;
+ const lineage=[];for(let n=owner;n?.tag==='node';n=n.parent)lineage.push(n);
+ if(point.x-margin<=viewport.x||point.x+margin>=box.x||point.y-margin<=viewport.y||point.y+margin>=viewport.y+viewport.height||
+    point.y<display.y+display.height*.1+margin||point.y>=display.y+display.height*.9-margin)return null;
+ if(visible.some(n=>{
+  const b=bounds(n);if(!b)return true;
+  if(point.x+margin<b.x||point.x-margin>=b.x+b.width||point.y+margin<b.y||point.y-margin>=b.y+b.height)return false;
+  return !lineage.includes(n)&&!behindDiscover(n,b)&&!(kids(n).length===1&&behindDiscover(kids(n)[0],bounds(kids(n)[0])));
+ }))return null;
+ const landmarks=[];
+ const measures=noClock?[['bottom-shade',bottom],['footer',footer]]:
+  [['top-shade',top],['clock',timer],...(full?[['bottom-shade',bottom],['footer',footer]]:[])];
+ for(const [role,n]of measures){
+  const b=bounds(n);
+  // The observed top shade keeps its full240px reported rectangle under the
+  // header. This is a measurement only, never an input surface or reconstructed
+  // rectangle. A clamped/reflowed height already fails the exact role geometry.
+  const reportedShade=full&&n===top&&b.y>=display.y&&b.y+b.height<viewport.y+viewport.height;
+  if(!reportedShade&&(!fullyVisible(n)||b.y<=viewport.y||b.y+b.height>=viewport.y+viewport.height))return null;
+  landmarks.push({key:hash(['pending-native-video',label(media),role]),...b});
+ }
+ if(Math.abs(landmarks[0].y-landmarks[1].y)<24)return null;
+ return {clock,route:{point,frame:{ownerKey:hash(['pending-native-video-owner',lineage.map(n=>[n.a.class,n.a['resource-id']||'',n.a['drawing-order']||'',bounds(n)])]),chromeKey,landmarks}}};
+}
 // A wheel scroll has no touch path. Verified passive native text or a poll gutter
 // supplies its hit point; two independent landmarks allow verification of motion.
 function staticWheelFrame(visible,owner,display,discover,kids,backdrops,measurementOnly,behindDiscover,polls=[],voice=null) {
@@ -451,6 +554,8 @@ function alternateScrollSurface(visible,owner,display,mediaSurface,geometry) {
  const voice=nativeVoiceWheel(visible,owner,display,kids,behindDiscover);
  const wheel=staticWheelFrame(visible,owner,display,geometry.discover,kids,headingBackdrops,measurementOnly,behindDiscover,polls,voice);
  if (wheel) {geometry.wheelPoint=wheel.point;geometry.scrollFrame=wheel.frame;}
+ const pendingVideo=pendingVideoGutter(visible,owner,display,kids,behindDiscover,geometry.recoveryChromeKey,geometry.skip);
+ if(pendingVideo){geometry.pendingVideoWheel=pendingVideo.route;geometry.pendingVideoClock=pendingVideo.clock;}
  if (mediaSurface) return mediaSurface;
  if (candidates.length!==1) return null;
  geometry.newChoiceLane=candidates[0].clipped;
@@ -541,7 +646,8 @@ function discoverScrollSurfaces(visible, discover, media, skip, originalPhoto) {
   compressed:compressed.length ? mediaScrollSurface(visible, media, compressed, root, false) : undefined,
   review:discover.enabled && fullyVisible(discover) ? mediaScrollSurface(visible, media, owners, root, geometry) : null,
   recoveryChromeKey:geometry.recoveryChromeKey,recoveryDrag:geometry.recoveryDrag,
-  wheelPoint:geometry.wheelPoint,scrollFrame:geometry.scrollFrame,newChoiceLane:geometry.newChoiceLane
+  wheelPoint:geometry.wheelPoint,scrollFrame:geometry.scrollFrame,newChoiceLane:geometry.newChoiceLane,
+  pendingVideoWheel:geometry.pendingVideoWheel,pendingVideoClock:geometry.pendingVideoClock
  };
 }
 function mediaScrollSurface(visible, media, owners, root, alternate) {
@@ -1027,6 +1133,10 @@ function readScreen(xml, { platform = 'hinge', foreground, photoIdentity, commen
  const originalPhoto=!prompts.length&&pictures.length===1&&result.photos[0].like?pictures[0]:null;
  const videos=videoScrollMedia(visible,result.name,skips[0]);
  const surfaces = discoverScrollSurfaces(visible,nav[0],[...pictures,...staticPrompts,...videos],skips[0],originalPhoto);
+ if(!result.identity&&!pictures.length&&!staticPrompts.length&&surfaces.pendingVideoWheel){
+  result.pendingVideoWheel=surfaces.pendingVideoWheel;
+  if(surfaces.pendingVideoClock){videoContainers.add(surfaces.pendingVideoClock);result.screenKey=screenRevision();}
+ }
  if(!result.identity&&!pictures.length&&!staticPrompts.length&&videos.length===1&&surfaces.review){
   for(const parent of clippedVideoClockParents(nodes,null,videos[0]))videoContainers.add(parent);
   result.screenKey=screenRevision();

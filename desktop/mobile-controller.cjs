@@ -1279,7 +1279,7 @@ class MobileController{
   let current=await observe();
   if(verification&&await this.recoverTerminalHinge(current,t,valid))return false;
   const unidentified=card=>card.kind==='profile'&&card.name&&card.name!==original.name&&!card.identity&&
-   (card.photos||[]).every(p=>p.key&&p.bounds&&!p.like&&!p.text)&&!card.prompts?.length&&Boolean(card.reviewScrollSurface||this.identityWheelRoute(card))&&!card.controls?.composer&&!card.controls?.sendLike&&!card.composerText?.trim();
+   (card.photos||[]).every(p=>p.key&&p.bounds&&!p.like&&!p.text)&&!card.prompts?.length&&Boolean(card.reviewScrollSurface||this.identityWheelRoute(card)||this.pendingVideoWheelRoute(card))&&!card.controls?.composer&&!card.controls?.sendLike&&!card.composerText?.trim();
   if(this.platform==='hinge'&&this.loaded&&this.checkpointStore&&pending?.kind==='like'&&unidentified(current)&&
      this.config.swipe.scrollProfile&&(verification||session.status==='running')&&session.now()>=(this.nextFeedRefreshAt||0)){
    const priorValid=valid,epoch=session.epoch,name=current.name;
@@ -1454,29 +1454,55 @@ class MobileController{
   return Boolean(this.android.wheelDiscover&&this.android.deviceIdentity&&
    Number.isInteger(s.reviewWheelPoint?.x)&&Number.isInteger(s.reviewWheelPoint?.y)&&wheelLandmarks(s.reviewScrollFrame));
  }
+ pendingVideoWheelRoute(s){
+  const run=this.session,pending=this.lastAction,route=s.pendingVideoWheel;
+  return Boolean(this.platform==='hinge'&&this.loaded&&this.checkpointStore&&!this.storageError&&!this.shuttingDown&&
+   this.isManagedPhone(this.binding)&&this.binding?.serial===this.android.serial&&this.binding.avd&&
+   ['running','paused','complete'].includes(run.status)&&Number.isSafeInteger(run.count)&&run.count>0&&run.count===this.reservedCount&&
+   pending?.kind==='like'&&pending.issued===true&&pending.identity&&pending.name&&pending.runId===run.runId&&
+   pending.count===run.count&&pending.sessionEndsAt===run.endsAt&&!pending.confirmation&&
+   this.verificationProgress?.runId===run.runId&&this.verificationProgress.count===run.count-1&&
+   this.config.mode==='like'&&this.config.swipe.likeRatio===1&&run.config.likeRatio===1&&isDeepStrictEqual(this.config.swipe,run.config)&&
+   this.config.swipe.scrollProfile&&!this.config.autoOpeners&&!this.config.autoSend&&!this.openerArmed&&!this.draft&&
+   (run.status==='running'||(!this.selectedPhoto&&!this.selectedPrompt))&&!this.reviewContext&&!this.skipOffer&&
+   (this.visible||(this.config.swipe.allowBackground&&run.config.allowBackground))&&this.observedForeground==='co.hinge.app'&&
+   s.kind==='profile'&&!s.identity&&s.name&&s.name!==pending.name&&!s.photos?.length&&!s.prompts?.length&&
+   !Object.values(s.controls||{}).some(Boolean)&&!s.composerText?.trim()&&/^[a-f0-9]{64}$/.test(s.recoveryChromeKey||'')&&
+   this.android.wheelDiscover&&this.android.deviceIdentity&&Number.isInteger(route?.point?.x)&&Number.isInteger(route?.point?.y)&&
+   route.point.x>=24&&route.point.y>=24&&/^[a-f0-9]{64}$/.test(route.frame?.ownerKey||'')&&
+   route.frame.chromeKey===s.recoveryChromeKey&&wheelLandmarks(route.frame));
+ }
  async identifyProfile(s,t,valid=()=>true,requireReviewSurface=false){
   if(this.platform!=='hinge'||s.kind!=='profile'||s.identity||(s.photos?.length&&!requireReviewSurface)||!s.name||!this.config.swipe.scrollProfile)return s;
   const name=s.name;
+  // A running Like can retain its automatically selected photo or prompt.
+  // Keep that exact selection throughout this pending-only navigation pass;
+  // paused manual selections are excluded by pendingVideoWheelRoute().
+  const selectionScope=()=>JSON.stringify([this.selectedPhoto,this.selectedPrompt,this.reviewContext,this.skipOffer]);
+  const expectedSelection=selectionScope();
   // Pending-action evidence may cross a long video and poll before a static card.
   // Its caller reserves the durable cooldown and requires a safe route per move.
   const moveLimit=requireReviewSurface?8:3;
   for(let i=0;i<moveLimit&&!s.identity;i++){
    this.assert(t,valid);
    let wheel=null;
-   if(!s.reviewScrollSurface&&this.identityWheelRoute(s)){
+   const pendingWheel=requireReviewSurface&&!this.identityWheelRoute(s)&&this.pendingVideoWheelRoute(s);
+   if(!s.reviewScrollSurface&&(this.identityWheelRoute(s)||pendingWheel)){
     // Ordinary discovery cannot replenish navigation spent by an unresolved rejection.
     if(!requireReviewSurface&&this.scopedPhotoRejection(t)?.attempted)throw alternativeUnavailable();
     await this.verifyBinding(t);const before=await this.fresh(s,t,valid);this.assert(t,valid);
-    if(before.reviewScrollSurface||!this.identityWheelRoute(before)||before.name!==name||
-       !isDeepStrictEqual(before.reviewWheelPoint,s.reviewWheelPoint)||!isDeepStrictEqual(before.reviewScrollFrame,s.reviewScrollFrame))
+    const route=pendingWheel?before.pendingVideoWheel:{point:before.reviewWheelPoint,frame:before.reviewScrollFrame};
+    if(before.reviewScrollSurface||!(pendingWheel?this.pendingVideoWheelRoute(before):this.identityWheelRoute(before))||before.name!==name||
+       !isDeepStrictEqual(route,pendingWheel?s.pendingVideoWheel:{point:s.reviewWheelPoint,frame:s.reviewScrollFrame}))
      throw transientError('The safe identity-review wheel route changed.');
-    wheel=before;
-    await this.android.wheelDiscover(before.reviewWheelPoint,()=>{try{this.assert(t,valid);return true}catch{return false}});
+    wheel={frame:route.frame,pending:pendingWheel};
+    const owned=()=>valid()&&(!pendingWheel||(this.pendingVideoWheelRoute(before)&&selectionScope()===expectedSelection));
+    await this.android.wheelDiscover(route.point,()=>{try{this.assert(t,owned);return true}catch{return false}});
    }else await this.scrollHinge(s,{fraction:.45,duration:450,direction:'up'},t,valid,requireReviewSurface);
    await this.pauseFor(450,t);this.assert(t,valid);s=await this.read(t);this.assert(t,valid);
    if(s.kind!=='profile')throw transientError('Profile evidence review interrupted: '+(s.reason||'Unrecognized screen.'));
    if(s.name!==name)throw transientError("Profile changed during identity review.");
-   if(wheel&&!wheelAdvanced(wheel.reviewScrollFrame,s.reviewScrollFrame))
+   if(wheel&&!wheelAdvanced(wheel.frame,wheel.pending?s.pendingVideoWheel?.frame:s.reviewScrollFrame))
     throw transientError('The identity-review wheel movement was not confirmed. Its pending action remains protected.');
   }
   return s;
@@ -1501,7 +1527,7 @@ class MobileController{
   // Native chrome permits observation, not a vote. Only defer endpoints already
   // handled by the worker's bounded unidentified/route-less pending recovery.
   const unidentified=(s.photos||[]).every(p=>p.key&&p.bounds&&!p.like&&!p.text)&&
-   this.config.swipe.scrollProfile&&Boolean(s.reviewScrollSurface||this.identityWheelRoute(s));
+   this.config.swipe.scrollProfile&&Boolean(s.reviewScrollSurface||this.identityWheelRoute(s)||this.pendingVideoWheelRoute(s));
   const noWheelRoute=!s.reviewWheelPoint||(s.reviewScrollFrame===null&&
    ['x','y'].every(key=>Number.isInteger(s.reviewWheelPoint[key])&&s.reviewWheelPoint[key]>=24&&s.reviewWheelPoint[key]<=16360));
   return unidentified||(!s.photos?.length&&!s.reviewScrollSurface&&noWheelRoute&&!s.recoveryDrag);

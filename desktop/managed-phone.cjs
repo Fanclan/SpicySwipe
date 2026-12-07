@@ -30,7 +30,7 @@ function knownStartupAnrWait(xml,title,titleHeight=54){
   if(nodes.length>12)return null;if(!tag[2])stack.push(nodes.length-1);rest=rest.slice(tag[0].length);
  }
  if(stack.length||nodes.length!==12)return null;
- // The captured Pixel Launcher title is 49px; the older two dialogs are 54px.
+ // The captured Pixel Launcher title is 49px; the other known dialogs are 54px.
  // Each public matcher chooses one exact geometry, never a height range.
  const delta=titleHeight-54,schema=[
   [-1,'android.widget.FrameLayout','','',[-32,-32,684,392+delta]],
@@ -59,6 +59,7 @@ function knownStartupAnrWait(xml,title,titleHeight=54){
 }
 function knownSystemUiWait(xml){return knownStartupAnrWait(xml,"System UI isn't responding");}
 function knownHingeAnrWait(xml){return knownStartupAnrWait(xml,"Hinge isn't responding");}
+function knownBumbleAnrWait(xml){return knownStartupAnrWait(xml,"Bumble isn't responding");}
 function knownPixelLauncherWait(xml){return knownStartupAnrWait(xml,"Pixel Launcher isn't responding",49);}
 
 // A consumed receipt is never replaced or removed, even after an uncertain tap
@@ -69,9 +70,10 @@ class BootRecoveryStore{
   const platform=Object.keys(phones).find(p=>phones[p].serial===binding?.serial&&phones[p].avd===binding?.avd);
   if(!platform||typeof binding.bootId!=='string'||! /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(binding.bootId))
    throw Error('A current managed phone boot binding is required for startup recovery.');
-  if(!['system-ui','hinge-app','pixel-launcher','pixel-launcher-open'].includes(kind)||kind==='hinge-app'&&platform!=='hinge')
-   throw Error('The startup recovery scope must match the managed Hinge app or Android System UI.');
-  const suffix=kind==='system-ui'?'':kind==='hinge-app'?'-app':'-'+kind;
+  if(!['system-ui','hinge-app','bumble-app','pixel-launcher','pixel-launcher-open'].includes(kind)||
+     kind==='hinge-app'&&platform!=='hinge'||kind==='bumble-app'&&platform!=='bumble')
+   throw Error('The startup recovery scope must match the assigned managed app or Android system component.');
+  const suffix=kind==='system-ui'?'':['hinge-app','bumble-app'].includes(kind)?'-app':'-'+kind;
   const metadata=kind==='system-ui'?{}:{kind,package:kind==='pixel-launcher'?'com.google.android.apps.nexuslauncher':
     {hinge:'co.hinge.app',bumble:'com.bumble.app'}[platform]};
   return {file:path.join(this.directory,platform+suffix+'-'+binding.bootId+'.json'),
@@ -175,7 +177,8 @@ class ManagedPhone {
     let state=await this.device.managedStartupState(binding,expectedPackage,owned);check();
     const recoveryFor=state=>state.systemUi?{kind:'system-ui',marker:state.systemUi,method:'waitForManagedSystemUi',name:'Android System UI'}:
       installed&&state.pixelLauncher?{kind:'pixel-launcher',marker:state.pixelLauncher,method:'waitForManagedPixelLauncher',name:'Pixel Launcher'}:
-      installed&&this.platform==='hinge'&&state.hingeAnr?{kind:'hinge-app',marker:state.hingeAnr,method:'waitForManagedHingeAnr',name:'Hinge'}:null;
+      installed&&this.platform==='hinge'&&state.hingeAnr?{kind:'hinge-app',marker:state.hingeAnr,method:'waitForManagedHingeAnr',name:'Hinge'}:
+      installed&&this.platform==='bumble'&&state.bumbleAnr?{kind:'bumble-app',marker:state.bumbleAnr,method:'waitForManagedBumbleAnr',name:'Bumble'}:null;
     const recovery=recoveryFor(state);let attemptedKind=null;
     if(!state.ready&&recovery&&this.recoveryStore){
       let reserved=false;
@@ -216,4 +219,4 @@ class ManagedPhone {
   }
 }
 
-module.exports = { phones, usesManagedPhone, ManagedPhone, knownSystemUiWait, knownHingeAnrWait, knownPixelLauncherWait, BootRecoveryStore };
+module.exports = { phones, usesManagedPhone, ManagedPhone, knownSystemUiWait, knownHingeAnrWait, knownBumbleAnrWait, knownPixelLauncherWait, BootRecoveryStore };
