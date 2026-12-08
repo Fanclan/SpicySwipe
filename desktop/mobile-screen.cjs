@@ -610,14 +610,25 @@ function videoScrollMedia(visible,name,skip) {
  const frames=kids(player),frame=frames[0],textures=frame?kids(frame):[],texture=textures[0],pb=bounds(player);
  if(frames.length!==1||frame.a.class!=='android.widget.FrameLayout'||!inert(frame)||label(frame)||
     textures.length!==1||texture.a.class!=='android.view.TextureView'||!inert(texture)||label(texture)||kids(texture).length||
-    !pb||frame.a.bounds!==player.a.bounds||texture.a.bounds!==player.a.bounds||pb.x!==b.x||pb.width!==b.width||
+    !pb||frame.a.bounds!==player.a.bounds||texture.a.bounds!==player.a.bounds||
     pb.y>b.y||pb.y+pb.height<b.y+b.height)return [];
- let owner=body;
+ let owner=body;const wrappers=[];
  for(;owner&&owner.a.scrollable!=='true';owner=owner.parent){
   const box=bounds(owner);
   if(owner.a.class!=='android.view.View'||!inert(owner)||label(owner)||!box||box.x!==b.x||box.width!==b.width)return [];
+  wrappers.push(owner);
  }
  if(!owner)return [];
+ if(pb.x!==b.x||pb.width!==b.width){
+  // This native square video reports full-viewport paint behind its inset card.
+  // Only the observed horizontal expansion is accepted; navigation still uses
+  // the named media bounds and the ordinary ownership/obstruction checks below.
+  const viewport=bounds(owner),scale=b.width/640;
+  if(player.a.class!=='y2m'||b.width!==b.height||!viewport||
+     pb.x!==viewport.x||pb.width!==viewport.width||pb.y!==b.y||pb.height!==b.height||
+     b.x!==viewport.x+40*scale||b.x+b.width!==viewport.x+viewport.width-40*scale||
+     wrappers.some(n=>n.a.bounds!==video.a.bounds))return [];
+ }
  const likes=visible.filter(n=>n.a.class==='android.widget.Button'&&['Like video','Like video prompt'].includes(label(n))&&sharesPhotoCard(video,n,owner));
  if(likes.length===0&&clippedCaptionVideo(visible,video,owner,kids))return [video];
  if(likes.length!==1||!likes[0].enabled||likes[0].a.clickable!=='true'||!fullyVisible(likes[0]))return [];
