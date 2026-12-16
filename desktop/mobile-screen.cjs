@@ -602,7 +602,7 @@ function videoScrollMedia(visible,name,skip) {
  const kids=n=>visible.filter(child=>child.parent===n);
  const inert=n=>n?.enabled&&n.visible&&n.a.clickable==='false'&&
   !['long-clickable','scrollable','focusable','focused','checkable','checked','selected','password'].some(k=>n.a[k]==='true');
- const videos=visible.filter(n=>n.a.class==='android.view.View'&&label(n)===name+"'s video");
+ const videos=visible.filter(n=>n.a.class==='android.view.View'&&profileLabel(n,name,'video'));
  if(videos.length!==1||skip.a.class!=='android.widget.Button'||skip.a.clickable!=='true'||!skip.enabled||!fullyVisible(skip))return [];
  const [video]=videos,b=bounds(video),body=video.parent,parts=kids(body),player=parts.find(n=>n!==video);
  if(!inert(video)||!b||!fullyVisible(video)||kids(video).length||parts.length!==2||!inert(player)||label(player)||
@@ -709,11 +709,16 @@ function sharesPhotoCard(photo, button, owner=null) {
  return false;
 }
 const label = node => clean(node.a['content-desc'] || node.a.text);
+// Skip trims trailing name whitespace. In a possessive label it becomes
+// one interior space after clean(). Keep the owner, punctuation and role exact.
+function profileLabel(node,name,role,prefix='') {
+ const text=label(node),owner=prefix+name,suffix="'s "+role;
+ return text===owner+suffix||text===owner+' '+suffix;
+}
 // Discover can show a second fixed button above Skip. Recognize the pair
 // only as background UI. Save must never become a vote or a scroll target.
 function pairedSaveForLater(visible,skip,name,discover) {
- const caption="Save "+name+"'s profile for later";
- const matches=visible.filter(n=>label(n)===caption);
+ const matches=visible.filter(n=>profileLabel(n,name,'profile for later','Save '));
  if(matches.length!==1)return null;
  const save=matches[0],holder=save.parent,group=skip.parent;
  if(holder?.parent!==group||!control(save)||!control(skip)||!save.a['content-desc']||clean(save.a.text))return null;
@@ -830,7 +835,7 @@ function videoClockAnchor(nodes,name) {
  const inert=(n,type='android.view.View')=>n?.a.class===type&&n.enabled&&n.visible&&!clean(n.a.text)&&!n.a.hint&&
   !['clickable','scrollable','long-clickable','focusable','focused','checkable','checked','selected','password','editable','context-clickable'].some(k=>n.a[k]==='true');
  const blank=n=>inert(n)&&!label(n),same=(a,b)=>Boolean(a&&b&&a.a.bounds===b.a.bounds);
- const matches=nodes.filter(n=>label(n)===name+"'s video");if(matches.length!==1)return null;
+ const matches=nodes.filter(n=>profileLabel(n,name,'video'));if(matches.length!==1)return null;
  const [video]=matches,body=video.parent,card=body?.parent,wrapper=card?.parent,owner=wrapper?.parent;
  const [title,content,actions]=kids(card),[media,player]=kids(body),frame=kids(player)[0],texture=kids(frame)[0];
  const inner=kids(actions)[0],button=kids(inner)[0];
@@ -1087,11 +1092,8 @@ function readScreen(xml, { platform = 'hinge', foreground, photoIdentity, commen
  result.name = label(skips[0]).slice(5); result.context.name = result.name;
  const saveForLater=pairedSaveForLater(visible,skips[0],result.name,nav[0]);
  // This native prompt action is recognized only for the current profile; it is never a photo target.
- const friendTake=n=>n.a.class==='android.widget.Button'&&label(n)==="Like "+result.name+"'s Friend's Take";
- // Native photo labels can preserve trailing whitespace from a profile name.
- // Normalize only the owner segment; retain the exact suffix, name casing and image type.
- const photoSuffix = "'s photo";
- const pictures = visible.filter(n => label(n).endsWith(photoSuffix) && clean(label(n).slice(0,-photoSuffix.length)) === result.name && n.a.class === 'android.widget.ImageView' && bounds(n));
+ const friendTake=n=>n.a.class==='android.widget.Button'&&profileLabel(n,result.name,"Friend's Take",'Like ');
+ const pictures = visible.filter(n => n.a.class === 'android.widget.ImageView' && profileLabel(n,result.name,'photo') && bounds(n));
  const prompts = [...new Set(visible.map(label).filter(text => /^Prompt: .+\. Answer: .+/.test(text)))];
  const staticPrompts=visible.filter(n=>n.a.class==='android.view.View'&&n.enabled&&n.a.clickable==='false'&&/^Prompt: .+\. Answer: .+$/.test(label(n))&&bounds(n));
  const detailLabels = new Set(['Age', 'Gender', 'Sexuality', 'Height', 'Religion', 'Politics', 'Languages Spoken', 'Dating Intentions']);
@@ -1148,7 +1150,7 @@ function readScreen(xml, { platform = 'hinge', foreground, photoIdentity, commen
     // Ignore only another native content card in the same feed, wholly outside the form.
     if(card.parent!==selectedCard.parent||card.a.class!=='android.view.View'||card.parent?.a.scrollable!=='true'||!b||b.x!==selected.x||b.width!==selected.width||!(b.y+b.height<=selected.y||b.y>=selected.y+selected.height)||button.x<b.x||button.y<b.y||button.x+button.width>b.x+b.width||button.y+button.height>b.y+b.height)continue;
     return visible.filter(content=>{
-     const owned=photoControl?pictures.includes(content):videoControl?content.a.class==='android.view.View'&&content.a.clickable==='false'&&label(content)===result.name+"'s video":staticPrompts.includes(content),box=bounds(content);
+     const owned=photoControl?pictures.includes(content):videoControl?content.a.class==='android.view.View'&&content.a.clickable==='false'&&profileLabel(content,result.name,'video'):staticPrompts.includes(content),box=bounds(content);
      if(!owned||!content.enabled||!box||box.x!==b.x||box.width!==b.width||box.y<b.y||box.y+box.height>b.y+b.height)return false;
      for(let parent=content.parent;parent;parent=parent.parent)if(parent===card)return true;
      return false;

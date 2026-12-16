@@ -305,6 +305,37 @@ test('Save for later above Skip leaves ordinary Discover and Like confirmation t
  assert.equal(read(withSaveForLater(like)).controls.sendLike,null);
 });
 
+test('Save for later accepts trailing name whitespace without changing profile ownership or targets',()=>{
+ for(const xml of [profile,like])for(const name of ['Sample',"Sam O'Neil",'Dotted İ']){
+  const saved=withSaveForLater(xml).replaceAll('Sample',name);
+  const before=read(saved,{commentText:''});
+  for(const space of [' ','  ','&#160;']){
+   const changed=saved.replace('Save '+name+'&apos;', 'Save '+name+space+'&apos;');
+   const s=read(changed,{commentText:''});
+   assert.equal(s.kind,xml===profile?'profile':'like',s.reason);
+   assert.equal(s.identity,before.identity);
+   assert.deepEqual(s.controls,before.controls);
+   assert.deepEqual(s.saveSkipBounds,before.saveSkipBounds);
+   assert.notEqual(s.screenKey,before.screenKey);
+   assert.equal(read(changed).controls.sendLike,null);
+  }
+ }
+});
+
+test('Save for later still rejects an ambiguous owner, edited suffix or mixed duplicate',()=>{
+ for(const xml of [profile,like]){
+  const saved=withSaveForLater(xml),spaced=saved.replace('Save Sample','Save Sample ');
+  const extra=saved.match(/<node[^>]*content-desc="Save Sample[^>]*\/>/)[0];
+  for(const changed of [spaced.replace('Save Sample','Save sample'),spaced.replace('Save Sample','Save Sample Jr'),
+   spaced.replace('&apos;s profile','&apos; s profile'),spaced.replace('for later','for later today'),
+   spaced.replace('</hierarchy>',extra+'</hierarchy>')]){
+   const s=read(changed,{commentText:''});
+   assert.equal(s.kind,'blocked');
+   assert.ok(Object.values(s.controls).every(c=>c===null));
+  }
+ }
+});
+
 test('Save for later requires the current person, paired controls and unobstructed actions',()=>{
  for(const xml of [profile,like]){
   const saved=withSaveForLater(xml);
@@ -434,6 +465,11 @@ test('clipped Hinge photos expose a scroll hint without authorizing a Like',()=>
 });
 
 const friendTakeButton='<node class="android.widget.Button" package="co.hinge.app" content-desc="Like Sample&apos;s Friend&apos;s Take" clickable="true" enabled="true" bounds="[875,1969][1001,2095]" />';
+test('Friends Take with trailing name whitespace remains background content only',()=>{
+ const s=read(profile.replace('</hierarchy>',friendTakeButton.replace('Sample&apos;', 'Sample &apos;')+'</hierarchy>'));
+ assert.equal(s.kind,'profile');
+ assert.deepEqual(s.controls,read(profile).controls);
+});
 test('Friends Take Like is recognized as content but only a photo can be targeted',()=>{
  const xml=profile.replace('</hierarchy>',friendTakeButton+'</hierarchy>'),s=read(xml);
  assert.equal(s.kind,'profile');assert.equal(s.controls.like.label,'Like photo');
@@ -846,6 +882,7 @@ function promptWithPreviousVideo() {
 }
 test('prompt confirmation tolerates only its separate preceding owned video card',()=>{
  const xml=promptWithPreviousVideo(),s=read(xml,{commentText:''});assert.equal(s.kind,'like');assert.equal(s.controls.sendLike.label,'Send priority like');assert.equal(s.prompts.length,1);
+ assert.deepEqual(read(xml.replace("Sample's video","Sample 's video"),{commentText:''}).controls,s.controls);
  for(const candidate of [xml.replace("Sample's video","Other's video"),xml.replace('Like video','Purchase video'),xml.replace('[53,118][1027,488]','[53,118][1027,1200]'),xml.replace('[875,336][1001,462]','[875,600][1001,726]')])assert.equal(read(candidate,{commentText:''}).controls.sendLike,null);
  const detached=promptScreen(true).replace('</hierarchy>',promptButton('Like video','[875,336][1001,462]','clickable="true"')+'</hierarchy>');assert.equal(read(detached,{commentText:''}).controls.sendLike,null);
 });
@@ -1409,6 +1446,15 @@ test('captioned video navigation rejects interactive players and obstacles in th
  assert.equal(read(xml,{foreground:'other.app'}).kind,'blocked');
 });
 
+test('native video with trailing name whitespace permits only the original review surface',()=>{
+ const {videoDiscover}=require('./fixtures/hinge-video-discover.cjs');
+ const xml=videoDiscover().replace('Example&apos;s video','Example &apos;s video');
+ const s=read(xml);
+ assert.deepEqual(s.reviewScrollSurface,{x:40,y:488,width:640,height:624});
+ assert.equal(s.identity,null);
+ assert.ok(Object.values(s.controls).every(c=>c===null));
+ assert.ok(!read(xml.replace('Example &apos;s video','Other &apos;s video')).reviewScrollSurface);
+});
 test('native video review exposes only an inert scroll surface, never identity or a voting target',()=>{
  const {videoDiscover}=require('./fixtures/hinge-video-discover.cjs');
  for(const top of [488,347]){

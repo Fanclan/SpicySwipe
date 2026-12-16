@@ -48,6 +48,13 @@ const passive=s=>{
  assert.equal(s.reviewScrollSurface,null);assert.equal(s.reviewWheelPoint,null);assert.equal(s.reviewScrollFrame,null);
 };
 
+test('the pending video anchor tolerates trailing name whitespace without authorizing any action',()=>{
+ const spaced=xml.replace('Sample&apos;s video','Sample &apos;s video'),s=read(spaced);
+ assert.notEqual(spaced,xml);passive(s);
+ assert.deepEqual(s.pendingVideoWheel?.point,{x:24,y:624});
+ assert.ok(!read(spaced.replace('Sample &apos;s video','Other &apos;s video')).pendingVideoWheel);
+});
+
 test('the captured 59px endpoint exposes only a pending-only gutter route with two independent full-bounds landmarks',()=>{
  const s=read(xml);passive(s);
  assert.deepEqual(s.pendingVideoWheel.point,{x:24,y:624});
