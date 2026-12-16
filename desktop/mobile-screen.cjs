@@ -709,6 +709,30 @@ function sharesPhotoCard(photo, button, owner=null) {
  return false;
 }
 const label = node => clean(node.a['content-desc'] || node.a.text);
+// Discover can show a second fixed button above Skip. Recognize the pair
+// only as background UI. Save must never become a vote or a scroll target.
+function pairedSaveForLater(visible,skip,name,discover) {
+ const caption="Save "+name+"'s profile for later";
+ const matches=visible.filter(n=>label(n)===caption);
+ if(matches.length!==1)return null;
+ const save=matches[0],holder=save.parent,group=skip.parent;
+ if(holder?.parent!==group||!control(save)||!control(skip)||!save.a['content-desc']||clean(save.a.text))return null;
+ const children=parent=>visible.filter(n=>n.parent===parent);
+ if(children(group).length!==2||children(holder).length!==1||children(save).length||children(skip).length)return null;
+ if([holder,group].some(n=>n.a.class!=='android.view.View'||label(n)||n.a.clickable!=='false'||n.a.focusable==='true')||
+    [save,skip,holder,group].some(n=>['long-clickable','scrollable','checkable','selected','password'].some(key=>n.a[key]==='true')))return null;
+ const a=bounds(save),b=bounds(skip),pair=bounds(group),tab=bounds(discover),display=bounds(visible[0]);
+ if(!tab||!display||tab.x!==0||tab.width>display.width/4||a.x+a.width>tab.width||b.y+b.height>tab.y)return null;
+ const gap=b.y-a.y-a.height;
+ if(holder.a.bounds!==save.a.bounds||pair.x!==a.x||pair.y!==a.y||pair.width!==a.width||pair.y+pair.height!==b.y+b.height||
+    a.x!==b.x||a.width!==a.height||a.width!==b.width||a.height!==b.height||gap<=0||gap>=a.height)return null;
+ for(const n of visible){
+  if(!label(n).startsWith('Like ')||n.a.class!=='android.widget.Button')continue;
+  const c=bounds(n);
+  if(c&&c.x<a.x+a.width&&c.x+c.width>a.x&&c.y<a.y+a.height&&c.y+c.height>a.y)return null;
+ }
+ return save;
+}
 function control(node, allowCompose = false) {
  if (!node || !node.enabled || !fullyVisible(node) || (!allowCompose && (node.a.clickable !== 'true' || node.a.class !== 'android.widget.Button'))) return null;
  return { key: hash([label(node), node.a['resource-id'], bounds(node)]), bounds: bounds(node), label: label(node) };
@@ -1061,6 +1085,7 @@ function readScreen(xml, { platform = 'hinge', foreground, photoIdentity, commen
  const skips = visible.filter(n => /^Skip .+/.test(label(n)));
  if (skips.length !== 1) return block('A single current profile could not be identified.');
  result.name = label(skips[0]).slice(5); result.context.name = result.name;
+ const saveForLater=pairedSaveForLater(visible,skips[0],result.name,nav[0]);
  // This native prompt action is recognized only for the current profile; it is never a photo target.
  const friendTake=n=>n.a.class==='android.widget.Button'&&label(n)==="Like "+result.name+"'s Friend's Take";
  // Native photo labels can preserve trailing whitespace from a profile name.
@@ -1131,7 +1156,8 @@ function readScreen(xml, { platform = 'hinge', foreground, photoIdentity, commen
    }
    return false;
   };
-  const backgroundControl=n=>promptConfirmation.length?promptBackgroundControl(n):n.a.class==='android.widget.Button'&&(profileContentLabels.has(label(n))||friendTake(n))&&bounds(n)?.y>=formBottom;
+  const backgroundControl=n=>n===saveForLater?bounds(n).y>=formBottom:
+   promptConfirmation.length?promptBackgroundControl(n):n.a.class==='android.widget.Button'&&(profileContentLabels.has(label(n))||friendTake(n))&&bounds(n)?.y>=formBottom;
   if(visible.some(n=>n.enabled && /Button$/.test(n.a.class||'') && (label(n)||n.a.clickable==='true') && !knownButtons.has(label(n)) && n!==skips[0]&&!backgroundControl(n)&&!photoCaptionControl(n)))return block('An unfamiliar Like control requires user attention.');
   result.kind = 'like'; result.controls.comment = control(comment[0], true);
   // HingeX automatically gives ordinary Likes priority. Roses are never selected.
@@ -1152,9 +1178,10 @@ function readScreen(xml, { platform = 'hinge', foreground, photoIdentity, commen
   return result;
  }
  const allowedLabels = new Set([...profileContentLabels, 'Undo last skip', 'More', 'Selfie Verified', 'Dating Preferences']);
- const unknownControl=visible.find(n => n.enabled && n.a.clickable === 'true' && /Button$/.test(n.a.class || '') && !allowedLabels.has(label(n)) && !friendTake(n) && n !== skips[0]);
+ const unknownControl=visible.find(n => n.enabled && n.a.clickable === 'true' && /Button$/.test(n.a.class || '') && !allowedLabels.has(label(n)) && !friendTake(n) && n !== skips[0] && n !== saveForLater);
  if (unknownControl) return block('Unrecognized profile control: '+(label(unknownControl).slice(0,80)||'(unlabeled)')+'.');
  result.kind = 'profile';
+ if(saveForLater)result.saveSkipBounds=bounds(skips[0].parent);
  const likes = [...find('Like photo'),...find('Like photo prompt')];
  result.photos = pictures.map(n => {
   const b = bounds(n); const matching = likes.filter(l => { const p = bounds(l); return sharesPhotoCard(n, l) && p && p.x >= b.x && p.y >= b.y && p.x + p.width <= b.x + b.width && p.y + p.height <= b.y + b.height; });

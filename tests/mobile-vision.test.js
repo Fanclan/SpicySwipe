@@ -70,6 +70,15 @@ test('private preview proof refuses unmeasured geometry and upscaling',()=>{
  for(const height of [250,300,576])assert.equal(previewProof({...previewFormBox,height},'like'),null);
  assert.equal(samePreviewPhoto(previewProof({x:40,y:40,width:320,height:320},'profile'),previewProof(previewFormBox,'like')),false);
 });
+test('Save for later covering photo samples invalidates scroll and preview evidence before identity reconstruction',async()=>{
+ const screen={platform:'hinge',kind:'profile',controls:{skip:null},photos:[{bounds:previewSourceBox}]};
+ const picture=previewFixture.photoPicture(previewSourceBox);
+ const plain=await evidence(picture,screen);
+ assert.ok(plain.previewEvidence[0]&&plain.scrollPhoto);
+ const covered=await evidence(picture,{...screen,saveSkipBounds:{x:40,y:848,width:96,height:224}});
+ assert.equal(covered.previewEvidence[0],null);
+ assert.equal(covered.scrollPhoto,null);
+});
 test('private preview evidence leaves saved legacy revision and scroll evidence unchanged',async()=>{
  const expected=[
   {kind:'profile',hashes:['162ead455a9a96d6'],patchDigests:['8eb5a04193bc957d12034c61e743a3fd5ca515de61e102dc4be1ea680c7dd793'],squareHashes:[null],scrollPhoto:false},

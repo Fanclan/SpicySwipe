@@ -3,7 +3,7 @@ const {createHash,randomUUID}=require('node:crypto');
 const {isDeepStrictEqual}=require('node:util');
 const Session=require('../shared/session.js');
 const Config=require('./mobile-config.cjs');
-const {sameClippedPhoto,sameScrollPhoto,samePhotoFrame,overlapsPhotoPatch,hasSourcePreviewProof,samePreviewSourceFrame,samePreviewPhoto,previewSourceOverlaysClear}=require('./mobile-vision.cjs');
+const {sameClippedPhoto,sameScrollPhoto,samePhotoFrame,overlapsPhotoPatch,profileOverlay,hasSourcePreviewProof,samePreviewSourceFrame,samePreviewPhoto,previewSourceOverlaysClear}=require('./mobile-vision.cjs');
 // Keep comparison samples out of renderer snapshots, event streams and saved sessions.
 const photoPatches = new WeakMap();
 const scrollPhotos = new WeakMap();
@@ -1054,9 +1054,9 @@ class MobileController{
     const result={...p,visual:photos[index]?.visual||null,visualSquare:photos[index]?.visualSquare||null};
     const preview=ev.previewEvidence?.[index];
     if(preview&&(s.kind!=='profile'||(s.controls?.skip?.label==='Skip '+s.name&&
-       previewSourceOverlaysClear(preview,[s.controls.skip.bounds,p.like?.bounds].filter(Boolean)))))previewPhotos.set(result,preview);
+       previewSourceOverlaysClear(preview,[profileOverlay(s),p.like?.bounds].filter(Boolean)))))previewPhotos.set(result,preview);
     if(ev.patchEvidence?.[index])photoPatches.set(result,ev.patchEvidence[index]);
-    if(index===0&&s.photos.length===1&&ev.scrollPhoto&&!overlapsPhotoPatch(p.bounds,s.controls?.skip?.bounds))scrollPhotos.set(result,ev.scrollPhoto);
+    if(index===0&&s.photos.length===1&&ev.scrollPhoto&&!overlapsPhotoPatch(p.bounds,profileOverlay(s)))scrollPhotos.set(result,ev.scrollPhoto);
     return result;
    });
    const revisions=s.photos.map(p=>{
@@ -1740,9 +1740,9 @@ class MobileController{
   // Random depth selects a different part of the profile; small bounded adjustments expose a full photo.
   let preferredPrompt=null;
   const targets=()=>{
-   // Discover paints its floating Skip button over the photo, but the Like preview omits it.
+   // Discover's floating Skip and optional Save buttons are absent in the Like preview.
    const skip=s.controls.skip;
-   const overlay=automaticPlainLike&&skip?.label==='Skip '+s.name?skip.bounds:null;
+   const overlay=automaticPlainLike&&skip?.label==='Skip '+s.name?profileOverlay(s):null;
    const photos=(s.photos||[]).filter(p=>p.like&&(!overlapsPhotoPatch(p.bounds,overlay)||
     (automaticPlainLike&&this.previewLikeEligible()&&(this.nativePhotoSource(s,p)||hasSourcePreviewProof(previewPhotos.get(p))))));
    const prompts=(s.prompts||[]).filter(p=>p.like).map(p=>({...p,type:'prompt'}));
@@ -1877,7 +1877,7 @@ class MobileController{
    const previewOwner=this.previewScope(t,valid),proof=previewOwner()&&hasSourcePreviewProof(previewPhotos.get(photo))?previewPhotos.get(photo):null;
    const nativeSource=Boolean(prepared&&selection&&selection.identity===s.identity&&selection.screenKey===s.screenKey&&
     (!selection.alternate||selection.previewVerification)&&previewOwner()&&this.nativePhotoSource(s,photo));
-   const needsPreview=Boolean(selection?.previewVerification||(proof&&overlapsPhotoPatch(photo.bounds,s.controls?.skip?.bounds)));
+   const needsPreview=Boolean(selection?.previewVerification||(proof&&overlapsPhotoPatch(photo.bounds,profileOverlay(s))));
    if(selection?.previewVerification&&!proof&&!nativeSource)throw alternativeUnavailable();
    if(nativeSource)await this.tapNativePhoto(s,photo,t,previewOwner,proof);
    else if(proof)await this.tapPreviewSource(s,photo,proof,t,previewOwner);else await this.tap(s,photo.like,t,valid);

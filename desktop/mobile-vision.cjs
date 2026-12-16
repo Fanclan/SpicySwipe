@@ -205,6 +205,8 @@ async function captureEvidence(screen,capturePicture,options){
   &&screen.photos.length===0&&screen.controls&&!screen.controls.comment;
  return evidence(hierarchyOnly?null:await capturePicture(),screen,options);
 }
+// The floating buttons are visible before a profile identity authorizes Skip.
+function profileOverlay(screen){return screen.saveSkipBounds||screen.controls?.skip?.bounds}
 async function evidence(picture,screen,{signal,ocr=readPngText,fromBitmap}={}){
  const hashes=(screen.photos||[]).map(p=>fingerprint(picture,p.bounds));
  const patchEvidence=screen.platform==='hinge' ? (screen.photos||[]).map(p=>photoPatchEvidence(picture,p.bounds,screen.kind)) : [];
@@ -216,9 +218,9 @@ async function evidence(picture,screen,{signal,ocr=readPngText,fromBitmap}={}){
  const result={hashes,patchEvidence,squareHashes};
  if(screen.platform==='hinge')result.previewEvidence=(screen.photos||[]).map(photo=>
   previewPhotoEvidence(picture,photo.bounds,screen.kind,
-   screen.kind==='profile'?[screen.controls?.skip?.bounds,photo.like?.bounds].filter(Boolean):[]));
+   screen.kind==='profile'?[profileOverlay(screen),photo.like?.bounds].filter(Boolean):[]));
  if(screen.platform==='hinge'&&screen.kind==='profile'&&screen.photos?.length===1){
-  result.scrollPhoto=scrollPhotoEvidence(picture,screen.photos[0],patchEvidence[0],screen.controls?.skip?.bounds);
+  result.scrollPhoto=scrollPhotoEvidence(picture,screen.photos[0],patchEvidence[0],profileOverlay(screen));
  }
  if(screen.kind==='like'&&screen.controls.comment){
   const b=screen.controls.comment.bounds,size=picture.getSize();
@@ -234,5 +236,5 @@ async function evidence(picture,screen,{signal,ocr=readPngText,fromBitmap}={}){
  }
  return result;
 }
-module.exports={fingerprint,squareFingerprint,photoPatchEvidence,sameClippedPhoto,sameScrollPhoto,samePhotoFrame,overlapsPhotoPatch,
+module.exports={fingerprint,squareFingerprint,photoPatchEvidence,sameClippedPhoto,sameScrollPhoto,samePhotoFrame,overlapsPhotoPatch,profileOverlay,
  previewPhotoEvidence,hasSourcePreviewProof,previewSourceOverlaysClear,samePreviewSourceFrame,samePreviewPhoto,captureEvidence,evidence,withoutCaret};

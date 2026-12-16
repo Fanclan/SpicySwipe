@@ -287,6 +287,63 @@ test('compressed Hinge Discover identifies the inert photo surface below a separ
  assert.equal(Object.hasOwn(read(feed(ordinary,'<node class="android.app.Dialog"/>')),'scrollSurface'),false);
 });
 
+function withSaveForLater(xml) {
+ const row=/<node[^>]*bounds="\[53,1963\]\[216,2126\]"[^>]*>(<node[^>]*content-desc="Skip Sample"[^>]*\/>)<\/node>/;
+ const saveBox='[53,1746][216,1909]';
+ const wrapper='<node class="android.view.View" package="co.hinge.app" enabled="true" clickable="false"';
+ const save='<node class="android.widget.Button" package="co.hinge.app" content-desc="Save Sample&apos;s profile for later" enabled="true" clickable="true" focusable="true" bounds="'+saveBox+'" />';
+ return xml.replace(row,wrapper+' bounds="[53,1746][216,2126]">'+wrapper+' bounds="'+saveBox+'">'+save+'</node>$1</node>');
+}
+
+test('Save for later above Skip leaves ordinary Discover and Like confirmation targets unchanged',()=>{
+ for(const [xml,kind] of [[profile,'profile'],[like,'like']]){
+  const screen=read(withSaveForLater(xml),{commentText:''}),original=read(xml,{commentText:''});
+  assert.equal(screen.kind,kind,screen.reason);
+  assert.deepEqual(screen.controls,original.controls);
+  assert.equal(screen.identity,original.identity);
+ }
+ assert.equal(read(withSaveForLater(like)).controls.sendLike,null);
+});
+
+test('Save for later requires the current person, paired controls and unobstructed actions',()=>{
+ for(const xml of [profile,like]){
+  const saved=withSaveForLater(xml);
+  const button=saved.match(/<node[^>]*content-desc="Save Sample[^>]*\/>/)[0];
+  for(const changed of [
+   saved.replace('Save Sample','Save Other'),saved.replace('for later','for later now'),
+   saved.replace(button,button+button),saved.replace(button,'').replace('</hierarchy>',button+'</hierarchy>'),
+   saved.replace(button,button.replace('android.widget.Button','android.widget.ImageButton')),
+   saved.replace(button,button.replace('clickable="true"','clickable="true" long-clickable="true"')),
+   saved.replaceAll('[53,1746][216,1909]','[53,1846][216,2009]'),
+   saved.replace('[53,1746][216,2126]','[53,1800][216,2126]'),
+  ]){
+   const s=read(changed,{commentText:''});
+   assert.equal(s.kind,'blocked');
+   assert.ok(Object.values(s.controls).every(c=>c===null));
+  }
+ }
+});
+
+test('Save for later may not cover a photo Like or sit inside the submission form',()=>{
+ const covered=withSaveForLater(profile).replace('[875,1464][1001,1590]','[53,1746][216,1909]');
+ const inside=withSaveForLater(like).replaceAll('[53,1746][216,1909]','[53,1270][216,1433]')
+  .replace('[53,1746][216,2126]','[53,1270][216,2126]');
+ for(const xml of [covered,inside]){
+  const screen=read(xml,{commentText:''});
+  assert.equal(screen.kind,'blocked');
+  assert.ok(Object.values(screen.controls).every(c=>c===null));
+ }
+});
+
+test('Save for later stays above the Discover tab and outside the center swipe path',()=>{
+ const saved=withSaveForLater(profile);
+ const moved=saved.replaceAll('[53,1746][216,','[459,1746][622,').replace('[53,1963][216,2126]','[459,1963][622,2126]');
+ assert.equal(read(moved).kind,'blocked');
+ const separated=saved.replaceAll('[53,1746][216,1909]','[53,800][216,963]').replace('[53,1746][216,2126]','[53,800][216,2126]');
+ assert.equal(read(separated).kind,'blocked');
+ assert.deepEqual(read(saved).saveSkipBounds,{x:53,y:1746,width:163,height:380});
+});
+
 test('only observed button classes and a shared photo card authorize Like or Skip', () => {
  const skipView = profile.replace(/(<node[^>]*class=")android\.widget\.Button("[^>]*content-desc="Skip Sample")/, '$1android.view.View$2');
  assert.equal(read(skipView).controls.skip,null);
