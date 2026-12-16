@@ -7,6 +7,7 @@ const {readScreen}=require('../desktop/mobile-screen.cjs');
 const xml=fs.readFileSync(path.join(__dirname,'fixtures/mobile/hinge-pending-video-gutter.xml'),'utf8');
 const actualAfter=fs.readFileSync(path.join(__dirname,'fixtures/mobile/hinge-pending-video-gutter-after.xml'),'utf8');
 const actualClipped=fs.readFileSync(path.join(__dirname,'fixtures/mobile/hinge-pending-video-gutter-clipped.xml'),'utf8');
+const mutedBanner=fs.readFileSync(path.join(__dirname,'fixtures/mobile/hinge-video-muted-banner.xml'),'utf8');
 const identified=fs.readFileSync(path.join(__dirname,'fixtures/mobile/hinge-profile.xml'),'utf8');
 const read=value=>readScreen(value,{foreground:'co.hinge.app'});
 const tick=(value,n)=>value.replace(/Elapsed time: \d+ seconds?/g,'Elapsed time: '+n+' seconds');
@@ -97,8 +98,8 @@ test('the actual 88-to-80-node wheel pair retains two independently translated r
  for(const seconds of [0,1,9,59])assert.deepEqual(read(tick(actualAfter,seconds)),after);
 });
 
-async function setup(mode='valid',beforeInput){
- let current=mode==='actual2'?actualAfter:mode==='dual'?moveClipped(128):mode==='handoff'?moveClipped(512):xml,
+async function setup(mode='valid',beforeInput,initial=xml){
+ let current=mode==='actual2'?actualAfter:mode==='dual'?moveClipped(128):mode==='handoff'?moveClipped(512):initial,
   saved,settings={sidebarConsentGiven:true,mobileConfig:{}},reads=0;
  const points=[],endpoint=Error('Synthetic endpoint reached after independently verified motion');
  const android={serial:'emulator-5554',inputEpoch:0,cancelInput(){this.inputEpoch++},
@@ -295,6 +296,50 @@ test('a synthetic identified successor after gutter navigation still needs two i
  assert.equal(x.reads()-before,2);assert.equal(result.hasPendingAction,false);assert.equal(result.verifiedCount,324);
  assert.equal(result.session.count,324);assert.equal(result.session.runId,x.original.session.runId);assert.equal(result.session.limit,1000);
  assert.equal(x.points.length,1);
+});
+
+test('a muted video below the date banner permits observation only and needs two later identified reads',async()=>{
+ const screen=read(mutedBanner);passive(screen);
+ assert.deepEqual(screen.pendingVideoWheel?.point,{x:24,y:624});
+ const x=await setup('identified',undefined,mutedBanner);
+ assert.equal(x.c.identityWheelRoute(screen),false);
+ const android=x.c.android,readHierarchy=android.hierarchy,device=android.deviceIdentity;
+ const events=[];
+ android.deviceIdentity=async()=>{events.push('binding');return device();};
+ android.hierarchy=async()=>{
+  const result=await readHierarchy();
+  if(result.xml===mutedBanner){events.push('video');result.xml=tick(mutedBanner,x.reads()+1);}
+  else {events.push('profile');assert.deepEqual(x.saved().pendingAction,x.original.pendingAction);}
+  return result;
+ };
+ // The new profile has no shared video landmarks. Its first appearance cannot verify motion or release the Like.
+ await assert.rejects(x.run(),/movement was not confirmed/);
+ assert.deepEqual(events.slice(-3),['binding','video','profile']);
+ assert.deepEqual(x.points,[{x:24,y:624}]);assert.equal(x.c.lastAction,x.guard);
+ assert.equal(x.saved().verificationProgress.count,323);assert.equal(x.saved().session.count,324);
+ const before=x.reads(),result=await x.run();
+ assert.equal(x.reads()-before,2);assert.deepEqual(events.slice(-2),['profile','profile']);
+ assert.equal(result.hasPendingAction,false);assert.equal(result.verifiedCount,324);
+ assert.equal(result.session.count,324);assert.equal(result.session.runId,x.original.session.runId);
+ assert.equal(x.points.length,1);
+});
+
+test('a changed phone or Unmute control after reservation prevents muted video navigation',async()=>{
+ for(const change of ['binding','button']){
+  const x=await setup('identified',undefined,mutedBanner),android=x.c.android;
+  const device=android.deviceIdentity,readHierarchy=android.hierarchy;
+  const reserved=()=>x.saved().nextFeedRefreshAt===400000;
+  android.deviceIdentity=async()=>change==='binding'&&reserved()?{serial:android.serial,avd:'Different'}:device();
+  android.hierarchy=async()=>{
+   const result=await readHierarchy();
+   if(change==='button'&&reserved())result.xml=mutate(tick(mutedBanner,9),39,{bounds:'[49,255][145,351]'});
+   return result;
+  };
+  await assert.rejects(x.run());
+  assert.ok(reserved());assert.deepEqual(x.points,[]);assert.equal(x.c.lastAction,x.guard);
+  assert.deepEqual(x.saved().pendingAction,x.original.pendingAction);
+  assert.equal(x.saved().session.count,324);assert.equal(x.saved().verificationProgress.count,323);
+ }
 });
 
 test('pending gutter input rechecks the original run, guard, binding, settings and manual work at dispatch',async()=>{

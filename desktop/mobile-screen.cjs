@@ -243,11 +243,36 @@ function nativeVoiceWheel(visible,owner,display,kids,behindDiscover){
  }
  return landmarks.length>=2?{point,landmarks}:null;
 }
+// The native date-ideas banner can be clipped down to a single text fragment.
+// It identifies the layout only. Neither the banner nor its button is a scroll
+// target, a motion landmark, or evidence of a new person.
+function dateIdeasAboveVideo(owner,wrapper,box,viewport,kids) {
+ const [banner,panel]=kids(owner);
+ if(panel!==wrapper||kids(owner).length!==2)return false;
+ const [frame]=kids(banner),[body]=kids(frame),[heading,action]=kids(body);
+ const [title]=kids(heading),buttons=kids(action),button=buttons.at(-1);
+ const scale=box.width/640;
+ const part=(n,role,order,children,x,top,width,bottom,clickable=false,text='')=>{
+  const b=bounds(n),flag=String(clickable);
+  return Boolean(b&&n.enabled&&n.visible&&n.a.package===PACKAGE&&n.a.class===role&&n.a['drawing-order']===String(order)&&
+   !n.a['resource-id']&&!n.a.hint&&!n.a['content-desc']&&n.a.text===text&&kids(n).length===children&&
+   n.a.clickable===flag&&n.a.focusable===flag&&!['long-clickable','scrollable','focused','checkable','checked','selected',
+    'password','editable','context-clickable'].some(k=>n.a[k]==='true')&&
+   b.x===box.x+x*scale&&b.width===width*scale&&b.y===Math.max(viewport.y-(clickable||n===banner?48:0)*scale,box.y-top*scale)&&
+   b.y+b.height===box.y-bottom*scale);
+ };
+ const view='android.view.View',line='android.widget.TextView';
+ return part(banner,view,0,1,0,219,640,40)&&part(frame,view,0,1,0,219,640,40)&&
+  part(body,view,0,2,0,219,640,40)&&part(heading,view,0,1,40,179,328,80)&&
+  part(title,line,0,0,40,179,328,80,false,'Add date ideas so it’s easier for someone to make the first move')&&
+  part(action,view,1,buttons.length,400,186,200,90,true)&&part(button,'android.widget.Button',1,0,400,179,200,97)&&
+  (box.y-121*scale<=viewport.y?buttons.length===1:buttons.length===2&&part(buttons[0],line,0,0,467,155,66,121,false,'Try it'));
+}
 // This native video has no safe touch path. Its left gutter belongs directly
 // to Discover, outside both clickable video and floating controls. Keep this
 // proof separate from ordinary review routes: only an issued pending Like may
 // use it, and two independent reported full-size boxes must measure each move.
-function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,skip) {
+function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,skip,discover) {
  if(!/^[a-f0-9]{64}$/.test(chromeKey||''))return null;
  const forbidden=['long-clickable','scrollable','focused','checkable','checked','selected','password','editable','context-clickable'];
  const cleanNode=n=>n?.enabled&&n.visible&&n.a.package===PACKAGE&&!n.a['resource-id']&&!n.a.hint&&!clean(n.a.text)&&
@@ -259,10 +284,20 @@ function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,
  const prompts=visible.filter(n=>/^Video prompt: \S/.test(label(n)));
  if(prompts.length!==1)return null;
  const [media]=prompts,body=media.parent,card=body?.parent,wrapper=card?.parent;
- const parts=kids(card),noClock=[3,4].includes(parts.length)&&kids(parts.at(-1)).length===2;
+ const parts=kids(card),lastChildren=kids(parts.at(-1));
+ // A clipped muted player may also end with two children (Unmute and
+ // the timer). Only a pair of passive cells can be the footer.
+ const noClock=[3,4].includes(parts.length)&&lastChildren.length===2&&lastChildren.every(blank);
  const [content]=parts,top=noClock&&parts.length===3?null:parts[1],bottom=parts[top?2:1],
   clock=noClock?null:parts[3],footer=noClock?parts.at(-1):parts[4];
- const [source,player]=kids(body),frame=kids(player)[0],texture=kids(frame)[0],timer=kids(clock)[0],five=parts.length===5;
+ const [source,player]=kids(body),frame=kids(player)[0],texture=kids(frame)[0],five=parts.length===5;
+ // The muted player has a separate, clickable Unmute button next to the
+ // elapsed-time label. Never treat that button as a landmark or gesture target.
+ const muted=player?.a['drawing-order']==='2';
+ const timer=kids(clock)[muted?1:0],unmute=muted&&kids(clock)[0];
+ if(muted&&(!pairedSaveForLater(visible,skip,label(skip).slice(5),discover)||
+    (!noClock&&(!cleanNode(unmute)||unmute.a.class!=='android.widget.Button'||label(unmute)!=='Unmute video'||
+     unmute.a.clickable!=='true'||unmute.a.focusable!=='true'||unmute.a['drawing-order']!=='0'||kids(unmute).length))))return null;
  if((parts.length!==4&&!five&&!noClock)||content!==body||source!==media||wrapper?.parent!==owner||
     !blank(wrapper)||kids(wrapper).length!==1||!blank(card)||
     !cleanNode(body)||body.a.class!=='android.view.View'||body.a.clickable!=='true'||body.a.focusable!=='true'||label(body)||
@@ -271,10 +306,10 @@ function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,
     !inert(frame,'android.widget.FrameLayout')||label(frame)||kids(frame).length!==1||
     !inert(texture,'android.view.TextureView')||label(texture)||kids(texture).length||
     (top&&(!blank(top)||kids(top).length))||!blank(bottom)||kids(bottom).length||
-    (!noClock&&(!blank(clock)||kids(clock).length!==1||!inert(timer)||kids(timer).length||
-     !/^Elapsed time: \d+ seconds?$/.test(label(timer))||timer.a['drawing-order']!=='0'))||
+    (!noClock&&(!blank(clock)||kids(clock).length!==(muted?2:1)||!inert(timer)||kids(timer).length||
+     !/^Elapsed time: \d+ seconds?$/.test(label(timer))||timer.a['drawing-order']!==(muted?'1':'0')))||
     parts.some((n,i)=>n.a['drawing-order']!==String(i))||
-    media.a['drawing-order']!=='0'||player.a['drawing-order']!=='3'||frame.a['drawing-order']!=='1'||texture.a['drawing-order']!=='1'||
+    media.a['drawing-order']!=='0'||(!muted&&player.a['drawing-order']!=='3')||frame.a['drawing-order']!=='1'||texture.a['drawing-order']!=='1'||
     ![wrapper,body].every(n=>same(n,card))||!same(player,frame)||!same(frame,texture))return null;
  const box=bounds(card),viewport=bounds(owner),paint=bounds(player);
  if(!box||!viewport||!paint||box.width<160)return null;
@@ -301,6 +336,7 @@ function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,
     !rect(top,box.x,box.y,box.width,240*scale)||
     !rect(bottom,box.x,box.y+720*scale,box.width,end-(box.y+720*scale))||
     !rect(clock,box.x+32*scale,box.y+8*scale,box.width-64*scale,96*scale)||
+    (muted&&!rect(unmute,box.x+8*scale,box.y+8*scale,96*scale,96*scale))||
     !rect(timer,box.x+545*scale,box.y+32*scale,63*scale,48*scale))return null;
  if(five||noClock){
   const [left,right]=kids(footer),inner=kids(right)[0],button=kids(inner)[0],y=noClock?end-136*scale:box.y+824*scale,height=end-y;
@@ -317,7 +353,8 @@ function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,
  const anchor=videoClockAnchor(visible,label(skip).slice(5));
  let named=anchor;while(named&&named.parent!==owner)named=named.parent;
  const heading=anchor&&bounds(anchor);
- const anchored=anchor&&named&&named!==wrapper&&heading&&heading.x===box.x&&heading.width===box.width&&heading.y+heading.height<=box.y;
+ const anchored=muted?dateIdeasAboveVideo(owner,wrapper,box,viewport,kids):
+  anchor&&named&&named!==wrapper&&heading&&heading.x===box.x&&heading.width===box.width&&heading.y+heading.height<=box.y;
  // The actual next viewport has no named sibling. Its complete visible owner
  // starts with this proved native panel; an unexplained or mismatched upper
  // card cannot substitute for the former anchor.
@@ -554,7 +591,7 @@ function alternateScrollSurface(visible,owner,display,mediaSurface,geometry) {
  const voice=nativeVoiceWheel(visible,owner,display,kids,behindDiscover);
  const wheel=staticWheelFrame(visible,owner,display,geometry.discover,kids,headingBackdrops,measurementOnly,behindDiscover,polls,voice);
  if (wheel) {geometry.wheelPoint=wheel.point;geometry.scrollFrame=wheel.frame;}
- const pendingVideo=pendingVideoGutter(visible,owner,display,kids,behindDiscover,geometry.recoveryChromeKey,geometry.skip);
+ const pendingVideo=pendingVideoGutter(visible,owner,display,kids,behindDiscover,geometry.recoveryChromeKey,geometry.skip,geometry.discover);
  if(pendingVideo){geometry.pendingVideoWheel=pendingVideo.route;geometry.pendingVideoClock=pendingVideo.clock;}
  if (mediaSurface) return mediaSurface;
  if (candidates.length!==1) return null;
