@@ -2,6 +2,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path');
+const Controller=require('../desktop/mobile-controller.cjs');
 const {readScreen}=require('../desktop/mobile-screen.cjs');
 const xml=fs.readFileSync(path.join(__dirname,'fixtures/mobile/hinge-video-muted-banner.xml'),'utf8');
 const read=value=>readScreen(value,{foreground:'co.hinge.app'});
@@ -30,12 +31,12 @@ test('the clipped date-ideas banner and muted video allow only a pending-action 
  assert.deepEqual(read(xml.replace('1 second','8 seconds')),s);
 });
 
+const at=(value,index)=>[...value.matchAll(/<node\b/g)][index].index;
 // Synthetic frames for checking translation and clipping rules, independent
 // of which point the application happens to reach on a particular review.
 function frameAt(top){
- const at=(value,index)=>[...value.matchAll(/<node\b/g)][index].index;
  let value=xml;
- if(top===320||top===361){
+ if(top===320||top===348||top===361){
   // The clock is the fourth and final child when the footer is below the fold.
   const footer=at(value,41);
   let end=footer;
@@ -61,11 +62,116 @@ function frameAt(top){
   [43,44,544,top+824,680,end],[45,45,564,top+844,660,Math.min(top+940,end)]);
  for(const [first,last,x,y,right,bottom]of panels)
   for(let i=first;i<=last;i++)value=edit(value,i,{bounds:`[${x},${y}][${right},${bottom}]`});
+ if(top>=218&&top<=228){
+  // At 220 only three pixels of the title are left. The action and its
+  // child have both left Discover, so neither node is in the native tree.
+  const action=at(value,27);
+  value=value.slice(0,action)+value.slice(value.indexOf('</node>',action)+7);
+  for(const i of [22,23,24])value=edit(value,i,{bounds:`[40,${i===22?89:137}][680,${top-40}]`});
+  for(const i of [25,26])value=edit(value,i,{bounds:`[80,137][408,${top-80}]`});
+  return value;
+ }
  if(top===233)return value;
  if(top<=119)return value.slice(0,at(value,22))+value.slice(at(value,29));
  const action=at(value,28);
  return value.slice(0,action)+`<node class="android.widget.TextView" package="co.hinge.app" text="Try it" content-desc="" clickable="false" focusable="false" enabled="true" drawing-order="0" bounds="[507,${top-155}][573,${top-121}]"/>`+value.slice(action);
 }
+
+// The video has moved above Discover's top edge. Keep no other cards
+// below it, so a generic text route cannot mask a missing video route.
+function footerAt(end,shade){
+ let value=frameAt(119);
+ for(const [from,to,x,y,right,bottom] of [
+  [22,24,40,89,680,end],[25,25,40,137,680,end],[26,28,40,0,680,end+89],
+  [29,29,40,89,680,end-720],[30,30,40,end-240,680,end],
+  [34,34,40,end-136,680,end],[35,35,40,end-136,532,end],[36,37,544,end-136,680,end],
+  [38,38,564,end-116,660,end-20]
+ ])for(let i=from;i<=to;i++)value=edit(value,i,{bounds:`[${x},${y}][${right},${bottom}]`});
+ value=edit(value,34,{'drawing-order':shade?'3':'2'});
+ value=value.slice(0,at(value,31))+value.slice(at(value,34));
+ if(shade)return value;
+ value=edit(value,30,{'drawing-order':'1'});
+ return value.slice(0,at(value,29))+value.slice(at(value,30));
+}
+
+test('a hidden shade or clipped timer cannot serve as a shared motion landmark',()=>{
+ const clipped=edit(frameAt(92),33,{bounds:'[585,137][648,172]'});
+ const steps=[[clipped,1052],[footerAt(924,true),924],[footerAt(796,false),796],
+  [footerAt(947,true),947],[footerAt(819,false),819],[footerAt(857,false),857]];
+ const frame=read(frameAt(115)).pendingVideoWheel.frame;
+ const bottom=frame.landmarks.slice(-2);
+ for(const [value,end] of steps){
+  const s=read(value);
+  assert.equal(s.identity,null);assert.ok(Object.values(s.controls).every(v=>!v));
+  assert.deepEqual(s.pendingVideoWheel?.point,{x:24,y:624},'end '+end);
+  const next=s.pendingVideoWheel.frame;
+  assert.equal(next.ownerKey,frame.ownerKey);assert.equal(next.chromeKey,frame.chromeKey);
+  assert.deepEqual(next.landmarks,bottom.map(n=>({...n,y:n.y+end-1075})));
+ }
+ for(const invalid of [
+  footerAt(858,false),edit(footerAt(819,false),29,{bounds:'[40,579][680,818]'}),
+  edit(footerAt(819,false),30,{bounds:'[40,682][680,819]'}),
+  edit(clipped,33,{bounds:'[585,137][648,171]'}),edit(clipped,33,{clickable:'true'}),
+  edit(clipped,32,{'content-desc':'Like'}),edit(clipped,34,{bounds:'[40,917][680,1052]'})
+ ])assert.equal(read(invalid).pendingVideoWheel,undefined);
+});
+
+test('losing shared landmarks stops the pass before continuing on the next cooldown',async()=>{
+ const frames=[frameAt(348),frameAt(220),edit(frameAt(92),33,{bounds:'[585,137][648,172]'}),
+  footerAt(924,true),footerAt(796,false)];
+ const binding={serial:'emulator-5554',avd:'Test_Hinge'};
+ let index=0,now=100000,saved,settings={sidebarConsentGiven:true,mobileConfig:{}};
+ const android={...binding,inputEpoch:0,cancelInput(){this.inputEpoch++},deviceIdentity:async()=>binding,
+  hierarchy:async()=>({xml:frames[index],foreground:'co.hinge.app'}),
+  wheelDiscover:async(point,valid)=>{
+   assert.ok(valid());assert.equal(saved.nextFeedRefreshAt,now+300000);
+   assert.deepEqual(point,index===0?read(frames[0]).reviewWheelPoint:{x:24,y:624});
+   if(index<frames.length-1)index++;
+   // A stationary last frame must end this pass too.
+  }};
+ const service={request:async(action,data)=>{
+  if(action==='save')settings={...settings,...data};
+  else assert.equal(action,'load');
+  return settings;
+ }};
+ const c=new Controller({android,service,platform:'hinge',wait:async()=>{},isManagedPhone:b=>b.avd===binding.avd,
+  checkpointStore:{read:()=>null,write:value=>{saved=structuredClone(value)}}});
+ await c.request('config',{mode:'like',autoOpeners:false,autoSend:false,
+  swipe:{maxSwipes:1000,sessionMinutes:null,likeRatio:1,scrollProfile:true,allowBackground:true}});
+ const runId='muted-video-test';
+ Object.assign(c.session,{status:'paused',phase:'paused',runId,count:8,endsAt:null,config:{...c.config.swipe}});
+ c.session.now=()=>now;c.reservedCount=8;c.verificationProgress={runId,count:7};c.binding=binding;
+ c.lastAction={kind:'like',identity:'prior-card',name:'Earlier',issued:true,runId,sessionEndsAt:null,count:8,createdAt:1};
+ c.persist();const original=saved.pendingAction;
+ for(const expected of [1,2,4]){
+  const s=c.snapshot();
+  await assert.rejects(c.request('verifyPending',{expectedRunId:runId,expectedCount:8,
+   expectedResumeEpoch:s.resumeEpoch,pendingActionToken:s.pendingActionToken}),/movement was not confirmed/);
+  assert.equal(index,expected);assert.deepEqual(saved.pendingAction,original);
+  assert.equal(saved.session.count,8);assert.equal(saved.verificationProgress.count,7);
+  now+=300001;
+ }
+});
+
+test('the banner can lose its entire action while a fragment of the original heading remains',()=>{
+ const before=read(frameAt(348)).pendingVideoWheel.frame;
+ for(let top=218;top<=227;top++){
+  const s=read(frameAt(top));
+  assert.equal(s.kind,'profile');assert.equal(s.identity,null);
+  assert.ok(Object.values(s.controls).every(value=>value===null));
+  assert.deepEqual(s.pendingVideoWheel?.point,{x:24,y:624},'top '+top);
+  const {frame}=s.pendingVideoWheel;
+  assert.equal(frame.ownerKey,before.ownerKey);assert.equal(frame.chromeKey,before.chromeKey);
+  assert.equal(frame.landmarks.length,2);
+  for(const n of before.landmarks)assert.deepEqual(frame.landmarks.find(m=>m.key===n.key),{...n,y:n.y-348+top});
+ }
+ const title=frameAt(220);
+ for(const invalid of [
+  frameAt(228),edit(title,25,{clickable:'true'}),edit(title,26,{text:'Other'}),
+  edit(title,26,{bounds:'[80,137][408,141]'}),edit(title,22,{bounds:'[40,89][680,181]'}),
+  edit(title,24,{focusable:'true'}),edit(title,26,{bounds:'[0,0][0,0]'})
+ ])assert.equal(read(invalid).pendingVideoWheel,undefined);
+});
 
 test('a clipped passive banner child preserves the two independent video measurements across both steps',()=>{
  const frames=[361,233,105].map(top=>read(frameAt(top)));

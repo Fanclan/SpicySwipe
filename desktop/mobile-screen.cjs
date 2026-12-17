@@ -252,10 +252,13 @@ function dateIdeasAboveVideo(owner,wrapper,box,viewport,kids) {
  const [frame]=kids(banner),[body]=kids(frame),[heading,action]=kids(body);
  const [title]=kids(heading),buttons=kids(action),button=buttons.at(-1);
  const scale=box.width/640;
- // The passive button ends 7px above its clickable parent. Android reports
- // an empty leaf when only that gap is visible at the edge of Discover.
- const clipped=box.y-97*scale<=viewport.y&&box.y-90*scale>viewport.y&&buttons.length===1;
+ // The heading extends 10px below the action, which extends 7px below
+ // its passive button. Android removes the whole action once it leaves
+ // Discover, but reports an empty leaf while only the 7px gap is visible.
+ const actionGone=box.y-90*scale<=viewport.y;
+ const clipped=!actionGone&&box.y-97*scale<=viewport.y&&buttons.length===1;
  const part=(n,role,order,children,x,top,width,bottom,clickable=false,text='')=>{
+  if(!n)return false;
   const b=bounds(n),flag=String(clickable);
   const placed=clipped&&n===button?n.a.bounds==='[0,0][0,0]':
    b&&b.x===box.x+x*scale&&b.width===width*scale&&b.y===Math.max(viewport.y-(clickable||n===banner?48:0)*scale,box.y-top*scale)&&
@@ -267,10 +270,10 @@ function dateIdeasAboveVideo(owner,wrapper,box,viewport,kids) {
  };
  const view='android.view.View',line='android.widget.TextView';
  const verified=part(banner,view,0,1,0,219,640,40)&&part(frame,view,0,1,0,219,640,40)&&
-  part(body,view,0,2,0,219,640,40)&&part(heading,view,0,1,40,179,328,80)&&
+  part(body,view,0,actionGone?1:2,0,219,640,40)&&part(heading,view,0,1,40,179,328,80)&&
   part(title,line,0,0,40,179,328,80,false,'Add date ideas so it’s easier for someone to make the first move')&&
-  part(action,view,1,buttons.length,400,186,200,90,true)&&part(button,'android.widget.Button',1,0,400,179,200,97)&&
-  (box.y-121*scale<=viewport.y?buttons.length===1:buttons.length===2&&part(buttons[0],line,0,0,467,155,66,121,false,'Try it'));
+  (actionGone||part(action,view,1,buttons.length,400,186,200,90,true)&&part(button,'android.widget.Button',1,0,400,179,200,97)&&
+   (box.y-121*scale<=viewport.y?buttons.length===1:buttons.length===2&&part(buttons[0],line,0,0,467,155,66,121,false,'Try it')));
  return verified?{clippedButton:clipped?button:null}:null;
 }
 // This native video has no safe touch path. Its left gutter belongs directly
@@ -320,6 +323,8 @@ function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,
  if(!box||!viewport||!paint||box.width<160)return null;
  const scale=box.width/640,end=box.y+box.height;
  const full=five&&box.height===960*scale&&end<=viewport.y+viewport.height;
+ const timerTop=box.y+32*scale;
+ const clippedTimer=muted&&full&&box.y>=viewport.y-48*scale&&timerTop<viewport.y;
  // The paired native capture establishes this portrait player's1137px height,
  // its88px overflow above the card, and the full136px footer after scrolling.
  // The media label is clipped to Discover even when its card keeps raw bounds.
@@ -330,19 +335,20 @@ function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,
  if(noClock){
   // The second captured move clips the native paint at the display and the
   // wrappers48px above Discover. Only the full bottom shade/footer measure
-  // further motion. A missing top shade is allowed solely after its entire
-  // reported range has crossed that clipping edge; no rectangle is invented.
+  // further motion. The muted player may omit a shade entirely above the
+  // visible viewport, even when the outer wrapper extends behind the header.
   const topEnd=end-720*scale;
   if(box.y!==viewport.y-48*scale||end>=viewport.y+viewport.height||
      paint.y!==display.y||paint.y+paint.height!==end+89*scale||
      !rect(bottom,box.x,end-240*scale,box.width,240*scale)||
-     (top?topEnd<=box.y||topEnd-box.y>240*scale||!rect(top,box.x,box.y,box.width,topEnd-box.y):topEnd>box.y))return null;
+     (top?topEnd<=box.y||topEnd-box.y>240*scale||!rect(top,box.x,box.y,box.width,topEnd-box.y):topEnd>(muted?viewport.y:box.y)))return null;
  }else if(paint.y!==box.y-88*scale||paint.y+paint.height!==Math.min(paint.y+1137*scale,display.y+display.height)||
     !rect(top,box.x,box.y,box.width,240*scale)||
     !rect(bottom,box.x,box.y+720*scale,box.width,end-(box.y+720*scale))||
     !rect(clock,box.x+32*scale,box.y+8*scale,box.width-64*scale,96*scale)||
     (muted&&!rect(unmute,box.x+8*scale,box.y+8*scale,96*scale,96*scale))||
-    !rect(timer,box.x+545*scale,box.y+32*scale,63*scale,48*scale))return null;
+    !rect(timer,box.x+545*scale,clippedTimer?viewport.y:timerTop,63*scale,
+          48*scale-(clippedTimer?viewport.y-timerTop:0)))return null;
  if(five||noClock){
   const [left,right]=kids(footer),inner=kids(right)[0],button=kids(inner)[0],y=noClock?end-136*scale:box.y+824*scale,height=end-y;
   if(![footer,left,right,inner].every(blank)||kids(footer).length!==2||kids(left).length||kids(right).length!==1||kids(inner).length!==1||
@@ -375,8 +381,11 @@ function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,
   return !lineage.includes(n)&&!behindDiscover(n,b)&&!(kids(n).length===1&&behindDiscover(kids(n)[0],bounds(kids(n)[0])));
  }))return null;
  const landmarks=[];
- const measures=noClock?[['bottom-shade',bottom],['footer',footer]]:
-  [['top-shade',top],['clock',timer],...(full?[['bottom-shade',bottom],['footer',footer]]:[])];
+ // A partially visible timer validates the layout only. Never substitute
+ // its expected full rectangle for the two required measured landmarks.
+ const measures=[];
+ if(!noClock&&!clippedTimer)measures.push(['top-shade',top],['clock',timer]);
+ if(full||noClock)measures.push(['bottom-shade',bottom],['footer',footer]);
  for(const [role,n]of measures){
   const b=bounds(n);
   // The observed top shade keeps its full240px reported rectangle under the
