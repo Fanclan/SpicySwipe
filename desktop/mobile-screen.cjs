@@ -252,21 +252,26 @@ function dateIdeasAboveVideo(owner,wrapper,box,viewport,kids) {
  const [frame]=kids(banner),[body]=kids(frame),[heading,action]=kids(body);
  const [title]=kids(heading),buttons=kids(action),button=buttons.at(-1);
  const scale=box.width/640;
+ // The passive button ends 7px above its clickable parent. Android reports
+ // an empty leaf when only that gap is visible at the edge of Discover.
+ const clipped=box.y-97*scale<=viewport.y&&box.y-90*scale>viewport.y&&buttons.length===1;
  const part=(n,role,order,children,x,top,width,bottom,clickable=false,text='')=>{
   const b=bounds(n),flag=String(clickable);
-  return Boolean(b&&n.enabled&&n.visible&&n.a.package===PACKAGE&&n.a.class===role&&n.a['drawing-order']===String(order)&&
+  const placed=clipped&&n===button?n.a.bounds==='[0,0][0,0]':
+   b&&b.x===box.x+x*scale&&b.width===width*scale&&b.y===Math.max(viewport.y-(clickable||n===banner?48:0)*scale,box.y-top*scale)&&
+   b.y+b.height===box.y-bottom*scale;
+  return Boolean(placed&&n.enabled&&n.visible&&n.a.package===PACKAGE&&n.a.class===role&&n.a['drawing-order']===String(order)&&
    !n.a['resource-id']&&!n.a.hint&&!n.a['content-desc']&&n.a.text===text&&kids(n).length===children&&
    n.a.clickable===flag&&n.a.focusable===flag&&!['long-clickable','scrollable','focused','checkable','checked','selected',
-    'password','editable','context-clickable'].some(k=>n.a[k]==='true')&&
-   b.x===box.x+x*scale&&b.width===width*scale&&b.y===Math.max(viewport.y-(clickable||n===banner?48:0)*scale,box.y-top*scale)&&
-   b.y+b.height===box.y-bottom*scale);
+    'password','editable','context-clickable'].some(k=>n.a[k]==='true'));
  };
  const view='android.view.View',line='android.widget.TextView';
- return part(banner,view,0,1,0,219,640,40)&&part(frame,view,0,1,0,219,640,40)&&
+ const verified=part(banner,view,0,1,0,219,640,40)&&part(frame,view,0,1,0,219,640,40)&&
   part(body,view,0,2,0,219,640,40)&&part(heading,view,0,1,40,179,328,80)&&
   part(title,line,0,0,40,179,328,80,false,'Add date ideas so it’s easier for someone to make the first move')&&
   part(action,view,1,buttons.length,400,186,200,90,true)&&part(button,'android.widget.Button',1,0,400,179,200,97)&&
   (box.y-121*scale<=viewport.y?buttons.length===1:buttons.length===2&&part(buttons[0],line,0,0,467,155,66,121,false,'Try it'));
+ return verified?{clippedButton:clipped?button:null}:null;
 }
 // This native video has no safe touch path. Its left gutter belongs directly
 // to Discover, outside both clickable video and floating controls. Keep this
@@ -353,7 +358,8 @@ function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,
  const anchor=videoClockAnchor(visible,label(skip).slice(5));
  let named=anchor;while(named&&named.parent!==owner)named=named.parent;
  const heading=anchor&&bounds(anchor);
- const anchored=muted?dateIdeasAboveVideo(owner,wrapper,box,viewport,kids):
+ const banner=muted&&dateIdeasAboveVideo(owner,wrapper,box,viewport,kids);
+ const anchored=muted?banner:
   anchor&&named&&named!==wrapper&&heading&&heading.x===box.x&&heading.width===box.width&&heading.y+heading.height<=box.y;
  // The actual next viewport has no named sibling. Its complete visible owner
  // starts with this proved native panel; an unexplained or mismatched upper
@@ -364,7 +370,7 @@ function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,
  if(point.x-margin<=viewport.x||point.x+margin>=box.x||point.y-margin<=viewport.y||point.y+margin>=viewport.y+viewport.height||
     point.y<display.y+display.height*.1+margin||point.y>=display.y+display.height*.9-margin)return null;
  if(visible.some(n=>{
-  const b=bounds(n);if(!b)return true;
+  const b=bounds(n);if(!b)return n!==banner?.clippedButton;
   if(point.x+margin<b.x||point.x-margin>=b.x+b.width||point.y+margin<b.y||point.y-margin>=b.y+b.height)return false;
   return !lineage.includes(n)&&!behindDiscover(n,b)&&!(kids(n).length===1&&behindDiscover(kids(n)[0],bounds(kids(n)[0])));
  }))return null;
@@ -377,7 +383,10 @@ function pendingVideoGutter(visible,owner,display,kids,behindDiscover,chromeKey,
   // header. This is a measurement only, never an input surface or reconstructed
   // rectangle. A clamped/reflowed height already fails the exact role geometry.
   const reportedShade=full&&n===top&&b.y>=display.y&&b.y+b.height<viewport.y+viewport.height;
-  if(!reportedShade&&(!fullyVisible(n)||b.y<=viewport.y||b.y+b.height>=viewport.y+viewport.height))return null;
+  // The full 63x48 timer can land exactly on the edge. Its size and offset
+  // were checked above. A clipped or shifted clock still fails.
+  const edgeTimer=muted&&full&&n===timer&&b.y===viewport.y;
+  if(!reportedShade&&(!fullyVisible(n)||(!edgeTimer&&b.y<=viewport.y)||b.y+b.height>=viewport.y+viewport.height))return null;
   landmarks.push({key:hash(['pending-native-video',label(media),role]),...b});
  }
  if(Math.abs(landmarks[0].y-landmarks[1].y)<24)return null;
