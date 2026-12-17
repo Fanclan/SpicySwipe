@@ -70,6 +70,17 @@ for(const pending of [false,true])test('real pre-reservation diagnostic transpor
  f.c.frameworkRecovery=options=>recovery.recover({...options,prepare:async()=>assert.fail('No reboot/readiness from unavailable diagnostics')});
  const result=await f.step();assert.ok(result.retryAfter>0);assert.equal(f.c.session.status,'running');assert.equal(f.c.session.count,35);assert.equal(fs.readdirSync(directory).length,0);
 });
+for(const pending of [false,true])test('missing AVD evidence defers recovery without consuming a Like or reboot pending='+pending,async t=>{
+ const f=await controller();if(!pending){f.c.lastAction=null;f.c.verificationProgress.count=35;f.c.persist();}
+ const directory=fs.mkdtempSync(path.join(os.tmpdir(),'framework-missing-avd-'));t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+ const before=structuredClone(f.saved()),{a,calls}=android(t,{avdReply:pending?' \r\nOK\r\n':''});
+ const {ManagedFrameworkRecovery}=require('../desktop/managed-framework-recovery.cjs'),recovery=new ManagedFrameworkRecovery({platform:'bumble',device:a,directory});
+ f.c.frameworkRecovery=options=>recovery.recover({...options,prepare:async()=>assert.fail('No readiness check without a phone identity')});
+ const result=await f.step();
+ assert.ok(result.retryAfter>0);assert.equal(f.c.session.status,'running');assert.equal(f.c.session.count,35);
+ for(const key of ['binding','pendingAction','verificationProgress'])assert.deepEqual(f.saved()[key],before[key]);
+ assert.deepEqual(calls,[['-s',phones.bumble.serial,'emu','avd','name']]);assert.deepEqual(fs.readdirSync(directory),[]);
+});
 test('actual controller shutdown and restore preserve recovery without resuming the original run',async t=>{
  const f=await controller(),root=fs.mkdtempSync(path.join(os.tmpdir(),'framework-controller-restore-')),directory=path.join(root,'receipts');fs.mkdirSync(directory);t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
  if(process.platform==='win32')for(const dir of [root,directory])require('./fixtures/web-receipt-directory.cjs')(t,dir);
@@ -87,11 +98,11 @@ test('actual controller shutdown and restore preserve recovery without resuming 
  const after=restored.checkpoint();for(const key of ['pendingAction','binding','config','verificationProgress'])assert.deepEqual(after[key],original[key]);assert.equal(after.session.limit,1000);assert.equal(after.session.endsAt,null);restored.shutdown();
 });
 
-function android(t,{healthy=false,changedBoot=false,wrongAvd=false,windowOverride,platform=process.platform}={}){
+function android(t,{healthy=false,changedBoot=false,avdReply=phones.bumble.avd+'\nOK',windowOverride,platform=process.platform}={}){
  const sdk=fs.mkdtempSync(path.join(os.tmpdir(),'spicyswipe-framework-adb-'));t.after(()=>fs.rmSync(sdk,{recursive:true,force:true}));fs.mkdirSync(path.join(sdk,'platform-tools'));fs.writeFileSync(path.join(sdk,'platform-tools',platform==='win32'?'adb.exe':'adb'),'');const calls=[],executables=[];let bootReads=0;
  const a=new Android({sdkRoot:sdk,platform,execFile:(file,args,_options,callback)=>{
   executables.push(file);calls.push(args);assert.deepEqual(args.slice(0,2),['-s',phones.bumble.serial]);let value='',error=null;const command=args.slice(2).join(' ');
-  if(command==='emu avd name')value=(wrongAvd?'Other':phones.bumble.avd)+'\nOK';
+  if(command==='emu avd name')value=avdReply;
   else if(command==='shell cat /proc/sys/kernel/random/boot_id')value=changedBoot&&++bootReads>1?'22222222-2222-4222-8222-222222222222':boot;
   else if(command==='shell cat /proc/uptime')value='600.12 42.3';
   else if(command==='shell date +%s')value='1796555100';
@@ -135,4 +146,19 @@ test('guest reboot is exact-bound and reserved before dispatch; cancellation pre
  await a.rebootManagedFramework(phones.bumble,boot,()=>true,()=>{reserved=true;assert.ok(!calls.some(args=>args.includes('reboot')))});assert.equal(reserved,true);assert.equal(calls.filter(args=>args.includes('reboot')).length,1);
  let valid=true;await assert.rejects(a.rebootManagedFramework(phones.bumble,boot,()=>valid,()=>{valid=false}),/changed|canceled/i);assert.equal(calls.filter(args=>args.includes('reboot')).length,1);
 });
-test('a different AVD cannot be rebooted',async t=>{const {a,calls}=android(t,{wrongAvd:true});assert.equal(typeof a.rebootManagedFramework,'function');await assert.rejects(a.rebootManagedFramework(phones.bumble,boot,()=>true,()=>assert.fail('No reservation')),/binding/i);assert.ok(!calls.some(args=>args.includes('reboot')));});
+test('only a blank or acknowledgement-only AVD reply is transient and neither authorizes reboot',async t=>{
+ for(const avdReply of ['',' \r\n','OK','\r\nOK\r\n']){
+  const {a,calls}=android(t,{avdReply});
+  await assert.rejects(a.managedFrameworkProbe(phones.bumble,()=>true),{code:'ANDROID_DEVICE_UNAVAILABLE'});
+  await assert.rejects(a.rebootManagedFramework(phones.bumble,boot,()=>true,()=>assert.fail('No reservation')),/binding/i);
+  assert.equal(calls.length,2);assert.ok(calls.every(args=>args.slice(2).join(' ')==='emu avd name'));
+ }
+});
+test('different, partial and ambiguous AVD identities still stop the probe and cannot authorize a reboot',async t=>{
+ for(const avdReply of ['Other\nOK','SpicySwipe_Bumble_API_3','SpicySwipe_Bumble_API_3\nOK','OK\nOK','\nOther\nOK']){
+  const {a,calls}=android(t,{avdReply});
+  await assert.rejects(a.managedFrameworkProbe(phones.bumble,()=>true),/AVD changed/i);
+  await assert.rejects(a.rebootManagedFramework(phones.bumble,boot,()=>true,()=>assert.fail('No reservation')),/binding/i);
+  assert.equal(calls.length,2);assert.ok(calls.every(args=>args.slice(2).join(' ')==='emu avd name'));
+ }
+});

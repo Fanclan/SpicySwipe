@@ -259,6 +259,117 @@ test('card changes after reservation never receive a Like or a verified slot',as
  await x.api.verifyPending();x.advance(1000);await x.api.verifyPending();
  assert.equal(x.api.snapshot().verifiedCount,0);assert.equal(x.api.snapshot().hasPendingAction,true);
 });
+test('a non-click at the limit gets a fresh review and a new reservation in the same slot',async t=>{
+ const file=directory(t),writes=[];let x;
+ x=await setup(t,file,{config:{maxSwipes:1},afterWrite:(kind,cp)=>{
+  writes.push([kind,cp.session.count,cp.pendingAction?.stage]);
+  if(kind==='reserve')x.dom.window.document.querySelector('article').dataset.userId='fixture-b';
+ }});
+ await x.api.request('start');await step(x);
+ const before=x.api.snapshot();
+ assert.equal(before.session.status,'running');assert.equal(before.session.count,1);
+ assert.equal(before.verifiedCount,0);assert.equal(before.completionVerified,false);assert.equal(x.clicks(),0);
+ await step(x);assert.equal(x.clicks(),0);assert.equal(x.api.snapshot().session.phase,'waiting');
+ x.advance(18000);await step(x);
+ assert.equal(x.clicks(),1);assert.equal(x.api.snapshot().session.count,1);
+ assert.equal(x.api.snapshot().session.runId,before.session.runId);assert.equal(x.api.snapshot().verifiedCount,0);
+ assert.deepEqual(writes.slice(1),[['reserve',1,'reserved'],['issued',1,'not-issued'],['retry',1,'reserved'],['issued',1,'issued']]);
+ assert.equal(x.store.record.checkpoint.lastCard,JSON.stringify(['id','fixture-b']));
+ x.dom.window.document.querySelector('article').dataset.userId='fixture-c';
+ await x.api.verifyPending();assert.equal(x.api.snapshot().completionVerified,false);
+ x.advance(1000);await x.api.verifyPending();assert.equal(x.api.snapshot().completionVerified,true);
+ const restored=await setup(t,file,{config:{maxSwipes:1}});
+ assert.equal(restored.api.snapshot().completionVerified,true);assert.equal(restored.waits.length,0);
+});
+async function savedNonClick(t,file,count,limit,paused,settings={}){
+ const config={...settings,maxSwipes:limit},source=await setup(t,file,{config});
+ await source.api.request('start');
+ const record=plain(source.store.record),cp=record.checkpoint;
+ cp.session.count=count;cp.verifiedThroughCount=count-1;
+ cp.lastCard=JSON.stringify(['id','fixture-a']);
+ cp.pendingAction={runId:cp.session.runId,key:cp.lastCard,at:Date.now()-5000,stage:'not-issued'};
+ if(count===limit)Object.assign(cp.session,{status:'complete',phase:'complete',completionReason:'limit'});
+ if(paused){cp.intent='paused';if(count!==limit)cp.session.status=cp.session.phase='paused'}
+ fs.writeFileSync(file,JSON.stringify(record));
+ return cp;
+}
+test('restored non-clicks preserve the guarded count and run even at the legacy cap',async t=>{
+ for(const [count,paused] of [[719,true],[1000,true],[1000,false]]){
+  const file=directory(t),cp=await savedNonClick(t,file,count,1000,paused);
+  const x=await setup(t,file,{config:{maxSwipes:1000}});
+  assert.equal(x.api.snapshot().session.count,count);assert.equal(x.api.snapshot().verifiedCount,count-1);
+  if(paused){
+   assert.equal(x.waits.length,0);
+   const resumeRunId=cp.session.runId;
+   await assert.rejects(x.api.request('start',{resumeRunId,expectedCount:count-1}),/changed/);
+   await x.api.request('start',{resumeRunId,expectedCount:count});
+  }
+  assert.equal(x.api.snapshot().session.status,'running');assert.equal(x.clicks(),0);
+  await step(x);
+  assert.equal(x.clicks(),1);assert.equal(x.api.snapshot().session.count,count);
+  assert.equal(x.api.snapshot().session.runId,cp.session.runId);
+  assert.equal(x.store.record.checkpoint.pendingAction.stage,'issued');
+  assert.equal(x.api.snapshot().verifiedCount,count-1);assert.equal(x.api.snapshot().completionVerified,false);
+ }
+});
+test('a changed card in a restored non-click needs a complete uninterrupted review',async t=>{
+ const file=directory(t),config={maxSwipes:1000,browsePhotos:true,maxPhotos:1};
+ const cp=await savedNonClick(t,file,719,1000,true,config);
+ const x=await setup(t,file,{config,html:html.replace('fixture-a','fixture-b')
+  .replace('</article>','<div role="button" aria-label="Next photo"></div></article>')});
+ const d=x.dom.window.document;let photos=0;
+ d.querySelector('[role="button"]').onclick=()=>photos++;
+ await x.api.request('start',{resumeRunId:cp.session.runId,expectedCount:719});
+ d.querySelector('button').disabled=true;await step(x);
+ assert.equal(photos,0);assert.equal(x.clicks(),0);
+ const cooldown=x.store.record.checkpoint.nextFeedRefreshAt;
+ x.advance(20000);await step(x);await step(x);
+ assert.ok(cooldown>0);assert.equal(x.store.record.checkpoint.nextFeedRefreshAt,cooldown);
+ d.querySelector('button').disabled=false;await step(x);await step(x);
+ assert.equal(photos,1);assert.equal(x.clicks(),0);
+ d.querySelector('article').dataset.userId='fixture-c';await step(x);
+ assert.equal(x.api.snapshot().session.status,'running');assert.equal(x.api.snapshot().session.count,719);
+ assert.deepEqual(x.store.record.checkpoint.pendingAction,cp.pendingAction);assert.equal(x.clicks(),0);
+ await step(x);await step(x);assert.equal(photos,2);assert.equal(x.clicks(),0);await step(x);
+ assert.equal(x.clicks(),1);assert.equal(x.api.snapshot().verifiedCount,718);
+ assert.equal(x.store.record.checkpoint.pendingAction.key,JSON.stringify(['id','fixture-c']));
+});
+test('an interrupted retry remains reserved across restart and cannot be replayed',async t=>{
+ for(const interrupt of ['pause','stop','lost acknowledgment','click error']){
+  const file=directory(t);await savedNonClick(t,file,1,2,false);
+  let x; x=await setup(t,file,{afterWrite:kind=>{
+   if(kind!=='retry')return;
+   if(interrupt==='lost acknowledgment')throw Error('lost');
+   if(interrupt==='click error')x.dom.window.document.querySelector('button').click=()=>{throw Error('ambiguous')};
+   else x.control(interrupt);
+  }});
+  await step(x);
+  assert.equal(x.clicks(),0);assert.equal(x.store.record.checkpoint.pendingAction.stage,'reserved');
+  const restored=await setup(t,file,{html:html.replace('fixture-a','fixture-b')});
+  if(restored.waits.length)await step(restored);
+  assert.equal(restored.clicks(),0);assert.equal(restored.api.snapshot().verifiedCount,0);
+  assert.equal(restored.store.record.checkpoint.pendingAction.stage,'reserved');
+ }
+});
+test('a non-click retains the last real vote across reload and repeated control changes',async t=>{
+ const file=directory(t);let x;
+ x=await setup(t,file,{afterWrite:(kind,cp)=>{
+  if(kind==='reserve'&&cp.session.count===2)x.dom.window.document.querySelector('article').dataset.userId='fixture-a';
+ }});
+ await x.api.request('start');await step(x);
+ x.dom.window.document.querySelector('article').dataset.userId='fixture-b';
+ await x.api.verifyPending();x.advance(1000);await x.api.verifyPending();await step(x);
+ assert.equal(x.clicks(),1);assert.equal(x.store.record.checkpoint.pendingAction.stage,'not-issued');
+ const restored=await setup(t,file);
+ await step(restored);assert.equal(restored.clicks(),0);
+ const d=restored.dom.window.document;
+ d.querySelector('article').dataset.userId='fixture-b';d.querySelector('button').setAttribute('aria-disabled','true');
+ await step(restored);await step(restored);
+ assert.equal(restored.clicks(),0);assert.equal(restored.api.snapshot().verifiedCount,1);
+ d.querySelector('button').removeAttribute('aria-disabled');
+ restored.advance(30000);await step(restored);await step(restored);
+ assert.equal(restored.clicks(),1);assert.equal(restored.api.snapshot().session.count,2);
+});
 test('a validated never-started saved checkpoint permits guarded fresh Start, but a stopped run does not',async t=>{
  const file=directory(t),x=await setup(t,file,{config:{maxSwipes:1000}});
  await x.api.request('pause');assert.equal(x.api.snapshot().session.runId,null);

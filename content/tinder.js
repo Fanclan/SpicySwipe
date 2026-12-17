@@ -36,7 +36,7 @@
     const hasPendingAction=Boolean(pendingAction);
     const completionVerified=durable&&checkpointLoaded&&!checkpointError&&!hasPendingAction&&
       state.status==='complete'&&state.completionReason==='limit'&&state.count===state.limit&&verifiedThroughCount===state.count;
-    const reason=checkpointError||(!pendingAction?'':pendingAction.stage==='issued'?
+    const reason=checkpointError||(!pendingAction?'':retryableReservation()?'No click was sent. Waiting to review the profile again.':pendingAction.stage==='issued'?
       (pendingReason||'Waiting to verify the previous Tinder action.'):'A reserved Tinder action is unconfirmed. Its budget remains charged.');
     return {connected:true,capabilities:{budgetGuard:1,durableCheckpoint:durable?1:0},context:context(),session:state,automaticDraft,controlIntent:durable?intent:null,
       hasPendingAction,pendingAgeMs:pendingAction?Math.max(0,Date.now()-pendingAction.at):null,
@@ -61,11 +61,25 @@
     checkpointQueue=work.catch(()=>{});
     return work;
   }
+  function retryableReservation(){
+    return durable&&pendingAction?.stage==='not-issued'&&pendingAction.key===lastCard&&
+      reservedCount===verifiedThroughCount+1&&intent!=='stopped';
+  }
   function applyCheckpointControl(saved){
     checkpointControl++;checkpointExists=true;checkpointError='';verificationCandidate=null;pendingFeedRefresh=null;
-    session.restore(saved.session);lastCard=saved.lastCard;pendingAction=saved.pendingAction;
+    lastCard=saved.lastCard;pendingAction=saved.pendingAction;
     reservedCount=saved.session.count;verifiedThroughCount=saved.verifiedThroughCount;
     nextFeedRefreshAt=saved.nextFeedRefreshAt;intent=saved.intent;
+    // Keep the public and durable budget charged. Only the scheduler uses
+    // actual clicks, so an unused final slot can still be reviewed.
+    const restored={...saved.session};
+    if(retryableReservation()&&pendingAction.runId===restored.runId){
+      restored.count=verifiedThroughCount;
+      if(restored.status==='complete'&&restored.completionReason==='limit'&&reservedCount===restored.limit){
+        restored.status='paused';restored.completionReason='';
+      }
+    }
+    session.restore(restored);
     neverStartedCheckpoint=saved.session.status==='idle'&&saved.session.runId===null&&saved.session.count===0&&!lastCard&&!pendingAction;
     notify();
   }
@@ -127,6 +141,10 @@
     const selectors=decision==='like'?['button[data-testid="gamepad-like"]','button[aria-label="Like" i]','button[class*="gamepad-button"][class*="like"]:not([class*="super"])']:['button[data-testid="gamepad-nope"]','button[aria-label="Nope" i]','button[aria-label="Pass" i]','button[class*="gamepad-button"][class*="nope"]'];
     return first(selectors,unique);
   }
+  function availableSwipe(button){
+    return button&&!button.closest('[aria-disabled="true" i]')&&getComputedStyle(button).visibility==='visible'&&
+      getComputedStyle(button).pointerEvents!=='none'&&refreshableFeed();
+  }
   // The cardsContainer/cards wrappers include queued profiles, not just the person on top.
   const cardSelectors=['[data-keyboard-gamepad="true"][aria-hidden="false"]','[data-testid="recs-card"]','[class*="recs-card"]','[class*="gamepad-card"]'];
   const currentCard=(unique=false)=>first(cardSelectors,unique);
@@ -162,9 +180,9 @@
           identityKind:identity?JSON.parse(identity.key)[0]:null,canRebind:Boolean(identity?.canRebind)};
       })};
   }
-  function differsFromLastCard(key){
-    if(key===lastCard)return false;
-    const [previousKind,previousValue,previousAge]=JSON.parse(lastCard);
+  function differsFromLastCard(key,previous=lastCard){
+    if(key===previous)return false;
+    const [previousKind,previousValue,previousAge]=JSON.parse(previous);
     const [kind,value,age]=JSON.parse(key);
     // A redraw can temporarily remove the account ID or the age from the same card.
     return kind===previousKind&&(value!==previousValue||Boolean(age&&previousAge&&age!==previousAge));
@@ -255,12 +273,13 @@
       nextFeedRefreshAt=now+feedCheckInterval;
       // A successor can omit its age indefinitely. Refreshing may expose better
       // evidence, but never makes that weak identity eligible for input or verification.
-      const weakPending=pendingAction?.stage==='issued'&&card&&identity&&!identity.canRebind&&
+      const weakPending=(pendingAction?.stage==='issued'||retryableReservation())&&card&&identity&&!identity.canRebind&&
         currentCard(true)===card&&getComputedStyle(card).visibility==='visible';
-      if(SSClient.refreshEmpty&&(!card||(identity?.canRebind&&identity.key===lastCard)||weakPending)&&refreshableFeed()){
+      const held=identity?.canRebind&&(identity.key===lastCard||retryableReservation()&&identity.key===pendingAction.previousKey);
+      if(SSClient.refreshEmpty&&(!card||held||weakPending)&&refreshableFeed()){
         const terminal=session.status==='complete'&&pendingAction?.stage==='issued'&&intent==='running';
         const request={card,key:identity?.key??null,weakPending:Boolean(weakPending),pending:pendingAction,
-          epoch:session.epoch,url:location.href,phase:terminal?'complete':pendingAction?'verifying previous action':phase,terminal,control:checkpointControl};
+          epoch:session.epoch,url:location.href,phase:terminal?'complete':pendingAction?.stage==='issued'?'verifying previous action':phase,terminal,control:checkpointControl};
         pendingFeedRefresh=request;
         const refresh=()=>{
           if(pendingFeedRefresh===request&&session.epoch===request.epoch&&checkpointControl===request.control)
@@ -276,7 +295,8 @@
     pendingFeedRefresh=null;
     if(durable&&checkpointError)throw Error(checkpointError);
     if(!await guardPage(config,valid,sleep))return;
-    if(pendingAction){
+    const retry=retryableReservation();
+    if(pendingAction&&!retry){
       if(!await verifyPending())return {retryAfter:cardRecheckInterval,phase:'verifying previous action'};
       if(!valid())return;
     }
@@ -292,12 +312,20 @@
     const identity=cardIdentity(card);
     if(durable&&!identity?.canRebind)return waitForFeed(card,identity);
     if(!identity&&!lastCard)throw new Error('Could not identify the visible profile. Check Tinder before continuing.');
-    if(lastCard&&(!identity||!differsFromLastCard(identity.key)))return waitForFeed(card,identity);
-    nextFeedRefreshAt=0;
+    const previousKey=retry?pendingAction.previousKey:lastCard;
+    if(previousKey&&(!identity||!differsFromLastCard(identity.key,previousKey)))return waitForFeed(card,identity);
+    const decide=()=>Math.random()<config.likeRatio?'like':'pass';
+    const retryDecision=retry?decide():null;
+    if(retry&&(currentCard(true)!==card||getComputedStyle(card).visibility!=='visible'||!availableSwipe(swipeButton(retryDecision,true))||
+        (identity.key!==lastCard&&!differsFromLastCard(identity.key))))return waitForFeed(card,identity);
+    const recheck={retryAfter:cardRecheckInterval,phase:'waiting for next profile'};
     const check=async()=>{
       if(!await guardPage(config,valid,sleep))return false;
-      const active=currentCard();
-      if(!active||cardIdentity(active)?.key!==identity.key||(active!==card&&(card.isConnected||!identity.canRebind)))throw new Error('The profile changed during review. Check Tinder before continuing.');
+      const active=currentCard(retry);
+      if(!active||cardIdentity(active)?.key!==identity.key||(active!==card&&(card.isConnected||!identity.canRebind))){
+        if(retry)return false;
+        throw new Error('The profile changed during review. Check Tinder before continuing.');
+      }
       card=active;
       return true;
     };
@@ -305,7 +333,7 @@
     if(config.browsePhotos&&config.maxPhotos>0){
       const advances=1+Math.floor(Math.random()*config.maxPhotos);
       for(let i=0;i<advances;i++){
-        if(!await check())return;
+        if(!await check())return recheck;
         const next=[...card.querySelectorAll('button[data-testid="next-photo"],button[aria-label="Next photo" i],button[aria-label="Next picture" i],[role="button"][aria-label="Next photo" i]')].find(visible);
         if(!next)break;
         next.click();
@@ -313,35 +341,39 @@
       }
     }
     if(config.scrollProfile){
-      if(!await check())return;
+      if(!await check())return recheck;
       const scroller=[card,...card.querySelectorAll('[data-testid="profile-scroll"],[class*="profileContent"],[class*="profile-content"]')].find(el=>visible(el)&&el.scrollHeight>el.clientHeight+20);
       if(scroller){
         const original=scroller.scrollTop;
         // Scroll only the profile's own overflow area, never the page or a message panel.
         scroller.scrollTop=Math.min(scroller.scrollHeight-scroller.clientHeight,original+scroller.clientHeight*(0.4+Math.random()*0.5));
-        if(!await sleep(dwell(),'reading')||!await check())return;
+        if(!await sleep(dwell(),'reading')||!await check())return recheck;
         if(card.contains(scroller))scroller.scrollTop=original;
       }
     }
-    if(!await check())return;
-    const decision=Math.random()<config.likeRatio?'like':'pass';
-    const button=swipeButton(decision);if(!button)throw new Error('No available swipe control. Check for a dialog, an empty queue, or your like limit.');
+    if(!await check())return recheck;
+    const decision=retryDecision||decide();
+    const button=swipeButton(decision,retry);
+    if(retry&&!availableSwipe(button))return waitForFeed(card,identity);
+    if(!button)throw new Error('No available swipe control. Check for a dialog, an empty queue, or your like limit.');
+    nextFeedRefreshAt=0;
     let savedAction=null;
     if(durable){
       const epoch=session.epoch,control=checkpointControl;
-      pendingAction={runId:session.runId,key:identity.key,stage:'reserved',at:Date.now()};
+      pendingAction={runId:session.runId,key:identity.key,stage:'reserved',at:Date.now(),...(previousKey?{previousKey}:{})};
       lastCard=identity.key;reservedCount=session.count+1;verificationCandidate=null;
-      await persistCheckpoint('reserve');
+      await persistCheckpoint(retry?'retry':'reserve');
       if(!valid()||session.epoch!==epoch||checkpointControl!==control)return;
-      guardLocation(config);
+      const cancelBeforeClick=async()=>{
+        pendingAction={...pendingAction,stage:'not-issued'};
+        await persistCheckpoint('issued');
+        return recheck;
+      };
+      try{guardLocation(config)}catch(error){await cancelBeforeClick();throw error}
       const active=currentCard(true);
       if(!active||cardIdentity(active)?.key!==identity.key||(active!==card&&!identity.canRebind)||
-          getComputedStyle(active).visibility!=='visible'||getComputedStyle(button).visibility!=='visible'||
-          getComputedStyle(button).pointerEvents==='none'||button.closest('[aria-disabled="true" i]')||
-          !refreshableFeed()||swipeButton(decision,true)!==button){
-        session.count=reservedCount;pendingAction={...pendingAction,stage:'not-issued'};
-        if(session.reachedProfileLimit())session.finish('limit');
-        await persistCheckpoint('issued');return {retryAfter:cardRecheckInterval,phase:'verifying previous action'};
+          getComputedStyle(active).visibility!=='visible'||!availableSwipe(button)||swipeButton(decision,true)!==button){
+        return cancelBeforeClick();
       }
       button.click();commit();
       pendingAction={...pendingAction,stage:'issued'};
@@ -364,7 +396,7 @@
       if(pending){pendingReason='The Tinder action was saved, but its activity log could not be written. Verification is still required.';notify()}
     }
   },changed:s=>{notify();if(s.status==='error')rpc('record',{kind:'error',detail:s.error}).catch(()=>{})}});
-  function reloadCheckpoint(){return {session:session.checkpoint(),lastCard,nextFeedRefreshAt}}
+  function reloadCheckpoint(){return {session:durableCheckpoint().session,lastCard,nextFeedRefreshAt}}
   function prepareEmptyRefresh(runId){
     if(!runId||session.runId!==runId||!pendingFeedRefresh)return null;
     const request=pendingFeedRefresh;
@@ -374,7 +406,7 @@
         (!terminal&&(session.status!=='running'||session.timeExpired()||session.nextActionAt-session.now()<1000))||
         session.phase!==request.phase||location.href!==request.url||
         currentCard()!==request.card||(request.card&&cardIdentity(request.card)?.key!==request.key)||
-        (request.weakPending&&(pendingAction!==request.pending||pendingAction?.stage!=='issued'||
+        (request.weakPending&&(pendingAction!==request.pending||(!retryableReservation()&&pendingAction?.stage!=='issued')||
           currentCard(true)!==request.card||getComputedStyle(request.card).visibility!=='visible'))||!refreshableFeed())return null;
     guardLocation(session.config);
     // The worker is waiting on its next feed check. Capturing here cannot interrupt
@@ -406,7 +438,7 @@
     if(Object.hasOwn(data,'resumeRunId')){
       if(options.length!==2||!Object.hasOwn(data,'expectedCount')||typeof data.resumeRunId!=='string'||
           !/^[a-f0-9]{32}$/.test(data.resumeRunId)||!Number.isInteger(data.expectedCount)||data.expectedCount<0)throw Error(invalid);
-      if(session.status!=='paused'||session.runId!==data.resumeRunId||session.count!==data.expectedCount)
+      if(session.status!=='paused'||session.runId!==data.resumeRunId||Math.max(session.count,reservedCount)!==data.expectedCount)
         throw Error('The paused Tinder session changed.');
       return;
     }
@@ -502,7 +534,10 @@
         if(intent==='running'&&session.status==='paused'&&settings.sidebarConsentGiven&&settings.desktopActive!==false&&
           /^\/app\/(recs|explore)(\/|$)/.test(location.pathname)&&compatible&&
           settings.messagingConfig.autoSend===false&&settings.messagingConfig.autoMessageOnMatch===false&&
-          (!hidden||(session.config.allowBackground&&settings.swipeConfig.allowBackground)))session.start();
+          (!hidden||(session.config.allowBackground&&settings.swipeConfig.allowBackground))){
+          session.start();
+          if(retryableReservation()&&saved.session.status!=='running')await persistCheckpoint('state');
+        }
       }
       setInterval(()=>{if(intent==='running'&&session.status==='complete')verifyPending()},cardRecheckInterval);
     }

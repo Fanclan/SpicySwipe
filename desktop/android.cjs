@@ -260,8 +260,12 @@ class Android {
     const {phones}=require('./managed-phone.cjs'),serial=binding?.serial,epoch=this.inputEpoch;
     if(!Object.values(phones).some(p=>p.serial===serial&&p.avd===binding.avd)||typeof valid!=='function')throw Error('A managed framework binding is required.');
     const check=()=>this._guard(serial,epoch,valid),run=args=>this._guardedOn(serial,epoch,args,valid);
-    check();const identity=(await run(['emu','avd','name'])).split(/\r?\n/)[0].trim();
-    if(identity!==binding.avd)throw Error('The managed framework AVD changed.');
+    check();const reply=await run(['emu','avd','name']);
+    // An empty reply or a lone console acknowledgement supplies no identity.
+    // Defer the probe without accepting any partial or mismatched name.
+    const evidence=reply.trim();
+    if(!evidence||evidence==='OK')throw Object.assign(Error('Android did not report its AVD name.'),{code:'ANDROID_DEVICE_UNAVAILABLE'});
+    if(reply.split(/\r?\n/)[0].trim()!==binding.avd)throw Error('The managed framework AVD changed.');
     const read=async(...args)=>(await run(['shell',...args])).trim();
     const bootId=await read('cat','/proc/sys/kernel/random/boot_id');
     const uptimeMs=Number((await read('cat','/proc/uptime')).split(/\s+/)[0])*1000;

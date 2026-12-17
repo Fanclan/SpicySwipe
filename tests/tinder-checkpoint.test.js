@@ -59,6 +59,25 @@ test('only a persisted issued reservation can be verified; count and cap never e
  assert.throws(()=>x.write('state',{...issued,session:{...issued.session,config:{...issued.session.config,maxSwipes:2000}}}),/budget|checkpoint/i);
  x.write('verify',verified);assert.equal(x.ticket().checkpoint.pendingAction,null);
 });
+test('retry only re-reserves an acknowledged non-click within its original budget and ownership',t=>{
+ const x=fixture(t),cp=checkpoint();x.write('start',cp);
+ const reserved=reservation(cp);x.write('reserve',reserved);
+ const retry=structuredClone(reserved);retry.pendingAction.at+=1000;
+ assert.throws(()=>x.write('retry',retry));
+ reserved.pendingAction.stage='not-issued';x.write('issued',reserved);
+ assert.throws(()=>x.write('verify',{...reserved,pendingAction:null,verifiedThroughCount:1}));
+ for(const mutate of [v=>v.session.count++,v=>v.verifiedThroughCount++,v=>v.intent='paused',
+  v=>v.session.status='paused',v=>v.pendingAction.at=100,
+  v=>v.pendingAction.stage='issued',v=>v.session.config.likeRatio=0.5,
+  v=>v.lastCard=v.pendingAction.key=JSON.stringify(['profile','Fixture',''])]){
+  const bad=structuredClone(retry);mutate(bad);assert.throws(()=>x.write('retry',bad));
+ }
+ const {revision}=x.ticket();x.write('retry',retry);
+ assert.throws(()=>x.store.write(document,revision,'retry',retry),/revision/);
+ assert.equal(x.ticket().checkpoint.session.count,1);assert.equal(x.ticket().checkpoint.verifiedThroughCount,0);
+ retry.pendingAction.stage='issued';x.write('issued',retry);retry.pendingAction.stage='reserved';
+ assert.throws(()=>x.write('retry',retry));
+});
 test('explicit Pause and Stop persist before renderer adoption and reject the old writer',t=>{
  const x=fixture(t),cp=checkpoint();x.write('start',cp);x.write('reserve',reservation(cp));
  const old=x.ticket().revision,pause=x.store.control('pause');

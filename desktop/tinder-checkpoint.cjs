@@ -32,7 +32,8 @@ function validate(checkpoint){
  check(runId(session.runId)||(session.runId===null&&session.status==='idle'&&session.count===0),
   'Invalid Tinder checkpoint run.');
  if(pendingAction!==null){
-  check(pendingAction&&Object.keys(pendingAction).sort().join(',')==='at,key,runId,stage'&&
+  check(pendingAction&&['at,key,runId,stage','at,key,previousKey,runId,stage'].includes(Object.keys(pendingAction).sort().join(','))&&
+   (!Object.hasOwn(pendingAction,'previousKey')||cardKey(pendingAction.previousKey)&&pendingAction.previousKey!==lastCard)&&
    pendingAction.runId===session.runId&&pendingAction.key===lastCard&&cardKey(pendingAction.key)&&
    ['reserved','issued','not-issued'].includes(pendingAction.stage)&&
    Number.isFinite(pendingAction.at)&&pendingAction.at>=0&&session.count>0,
@@ -76,7 +77,7 @@ class TinderCheckpoint{
   this.usable();check(id===this.document&&documentId(id),'Tinder document ownership changed.');
   check(revision===(this.record?.revision||0),'Tinder checkpoint revision changed.');
   const next=validate(checkpoint),before=this.record?.checkpoint;
-  check(['start','reserve','issued','verify','state'].includes(kind),'Unknown Tinder checkpoint operation.');
+  check(['start','reserve','retry','issued','verify','state'].includes(kind),'Unknown Tinder checkpoint operation.');
   if(!before){
    check(kind==='start'&&next.session.count===0&&next.verifiedThroughCount===0&&next.pendingAction===null&&next.lastCard===null,
     'A new Tinder checkpoint must start with an unused budget.');
@@ -97,11 +98,23 @@ class TinderCheckpoint{
   check(current.count===old.count+(kind==='reserve'?1:0),'Tinder checkpoint count changed.');
   check(next.verifiedThroughCount===(kind==='verify'?current.count:before.verifiedThroughCount),
    'Tinder verified progress changed.');
-  if(kind==='reserve'){
+  if(kind==='reserve'||kind==='retry'){
    check(old.endsAt===null||old.endsAt>Date.now(),'The Tinder session deadline expired before reservation.');
    check(before.intent==='running'&&old.status==='running'&&next.intent==='running'&&current.status==='running'&&
-    !before.pendingAction&&before.verifiedThroughCount===old.count&&next.pendingAction?.stage==='reserved'&&next.lastCard!==before.lastCard,
+    next.pendingAction?.stage==='reserved',
     'The Tinder reservation does not own this action.');
+   if(kind==='retry'){
+    // A pre-click cancellation still owns its original slot. A crash after a
+    // reservation, or after input, must never be treated as a cancellation.
+    const prior=before.pendingAction,key=JSON.parse(next.lastCard);
+    check(prior?.stage==='not-issued'&&before.verifiedThroughCount===old.count-1&&
+     next.pendingAction.previousKey===prior.previousKey&&next.pendingAction.at>prior.at&&
+     key[0]===JSON.parse(prior.key)[0]&&(key[0]==='id'||key[2]),
+     'Only a confirmed Tinder non-click can reuse its reservation.');
+   }else{
+    check(!before.pendingAction&&before.verifiedThroughCount===old.count&&next.lastCard!==before.lastCard&&
+     (next.pendingAction.previousKey??null)===before.lastCard,'The Tinder reservation does not own this action.');
+   }
   }else{
    if(kind==='issued'||kind==='verify')check(next.intent===before.intent,'Tinder control intent changed.');
    if(kind==='state'&&before.intent!=='running')check(next.intent!=='running','Only an explicit Start can change the Tinder control intent.');
