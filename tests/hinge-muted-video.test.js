@@ -36,7 +36,7 @@ const at=(value,index)=>[...value.matchAll(/<node\b/g)][index].index;
 // of which point the application happens to reach on a particular review.
 function frameAt(top){
  let value=xml;
- if(top===320||top===348||top===361){
+ if(top===320||top===326||top===348||top===361){
   // The clock is the fourth and final child when the footer is below the fold.
   const footer=at(value,41);
   let end=footer;
@@ -62,12 +62,16 @@ function frameAt(top){
   [43,44,544,top+824,680,end],[45,45,564,top+844,660,Math.min(top+940,end)]);
  for(const [first,last,x,y,right,bottom]of panels)
   for(let i=first;i<=last;i++)value=edit(value,i,{bounds:`[${x},${y}][${right},${bottom}]`});
- if(top>=218&&top<=228){
+ if(top>=178&&top<=228){
   // At 220 only three pixels of the title are left. The action and its
   // child have both left Discover, so neither node is in the native tree.
   const action=at(value,27);
   value=value.slice(0,action)+value.slice(value.indexOf('</node>',action)+7);
   for(const i of [22,23,24])value=edit(value,i,{bounds:`[40,${i===22?89:137}][680,${top-40}]`});
+  if(top<=217){
+   const heading=at(value,25);
+   return value.slice(0,heading)+value.slice(value.indexOf('</node>',heading)+7);
+  }
   for(const i of [25,26])value=edit(value,i,{bounds:`[80,137][408,${top-80}]`});
   return value;
  }
@@ -171,6 +175,33 @@ test('the banner can lose its entire action while a fragment of the original hea
   edit(title,26,{bounds:'[80,137][408,141]'}),edit(title,22,{bounds:'[40,89][680,181]'}),
   edit(title,24,{focusable:'true'}),edit(title,26,{bounds:'[0,0][0,0]'})
  ])assert.equal(read(invalid).pendingVideoWheel,undefined);
+});
+
+test('only the exact passive banner remnant survives below the clipped heading',()=>{
+ const before=read(frameAt(326)).pendingVideoWheel.frame;
+ for(let top=178;top<=217;top++){
+  const s=read(frameAt(top));
+  assert.equal(s.kind,'profile');assert.equal(s.identity,null);
+  assert.ok(Object.values(s.controls).every(v=>!v));
+  assert.deepEqual(s.pendingVideoWheel?.point,{x:24,y:624},'top '+top);
+  const next=s.pendingVideoWheel.frame;
+  assert.equal(next.ownerKey,before.ownerKey);assert.equal(next.chromeKey,before.chromeKey);
+  assert.deepEqual(next.landmarks,before.landmarks.map(n=>({...n,y:n.y+top-326})));
+ }
+ const remainder=frameAt(198),bodyEnd=remainder.indexOf('</node>',at(remainder,24));
+ const visible=frameAt(218),heading=at(visible,25);
+ const extra='<node class="android.view.View" package="co.hinge.app" text="" content-desc="" clickable="false" enabled="true" bounds="[80,137][408,141]"/>';
+ for(const invalid of [
+  edit(remainder,22,{bounds:'[40,89][680,159]'}),edit(remainder,23,{bounds:'[40,136][680,158]'}),
+  edit(remainder,24,{clickable:'true'}),edit(remainder,24,{text:'Other'}),edit(remainder,24,{focusable:'true'}),
+  edit(remainder,24,{'content-desc':'Like'}),edit(remainder,24,{'drawing-order':'1'}),
+  edit(remainder,25,{'drawing-order':'0'}),edit(remainder,24,{bounds:'[0,0][0,0]'}),
+  remainder.slice(0,bodyEnd)+extra+remainder.slice(bodyEnd),
+  remainder.slice(0,at(remainder,22))+remainder.slice(at(remainder,25)),
+  visible.slice(0,heading)+visible.slice(visible.indexOf('</node>',heading)+7)
+ ]){
+  assert.notEqual(invalid,remainder);assert.equal(read(invalid).pendingVideoWheel,undefined);
+ }
 });
 
 test('a clipped passive banner child preserves the two independent video measurements across both steps',()=>{

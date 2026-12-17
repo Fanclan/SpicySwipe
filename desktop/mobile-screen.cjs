@@ -243,9 +243,8 @@ function nativeVoiceWheel(visible,owner,display,kids,behindDiscover){
  }
  return landmarks.length>=2?{point,landmarks}:null;
 }
-// The native date-ideas banner can be clipped down to a single text fragment.
-// It identifies the layout only. Neither the banner nor its button is a scroll
-// target, a motion landmark, or evidence of a new person.
+// The native date-ideas banner can shrink to an empty strip. It identifies
+// the layout only. It is never a scroll target, landmark or profile identity.
 function dateIdeasAboveVideo(owner,wrapper,box,viewport,kids) {
  const [banner,panel]=kids(owner);
  if(panel!==wrapper||kids(owner).length!==2)return false;
@@ -269,12 +268,19 @@ function dateIdeasAboveVideo(owner,wrapper,box,viewport,kids) {
     'password','editable','context-clickable'].some(k=>n.a[k]==='true'));
  };
  const view='android.view.View',line='android.widget.TextView';
- const verified=part(banner,view,0,1,0,219,640,40)&&part(frame,view,0,1,0,219,640,40)&&
-  part(body,view,0,actionGone?1:2,0,219,640,40)&&part(heading,view,0,1,40,179,328,80)&&
-  part(title,line,0,0,40,179,328,80,false,'Add date ideas so it’s easier for someone to make the first move')&&
-  (actionGone||part(action,view,1,buttons.length,400,186,200,90,true)&&part(button,'android.widget.Button',1,0,400,179,200,97)&&
-   (box.y-121*scale<=viewport.y?buttons.length===1:buttons.length===2&&part(buttons[0],line,0,0,467,155,66,121,false,'Try it')));
- return verified?{clippedButton:clipped?button:null}:null;
+ const headingGone=box.y-80*scale<=viewport.y;
+ const childCount=headingGone?0:actionGone?1:2;
+ if(wrapper.a['drawing-order']!=='1'||!part(banner,view,0,1,0,219,640,40)||
+    !part(frame,view,0,1,0,219,640,40)||!part(body,view,0,childCount,0,219,640,40))return null;
+ if(!headingGone&&(!part(heading,view,0,1,40,179,328,80)||
+    !part(title,line,0,0,40,179,328,80,false,'Add date ideas so it’s easier for someone to make the first move')))return null;
+ if(!actionGone){
+  const labelGone=box.y-121*scale<=viewport.y;
+  if(!part(action,view,1,labelGone?1:2,400,186,200,90,true)||
+     !part(button,'android.widget.Button',1,0,400,179,200,97)||
+     (!labelGone&&!part(buttons[0],line,0,0,467,155,66,121,false,'Try it')))return null;
+ }
+ return {clippedButton:clipped?button:null};
 }
 // This native video has no safe touch path. Its left gutter belongs directly
 // to Discover, outside both clickable video and floating controls. Keep this
