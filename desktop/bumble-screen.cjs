@@ -104,7 +104,7 @@ function peopleWheel(nodes,context,h){
      /(?:Dialog|PopupWindow|EditText|WebView|SeekBar|Spinner|Switch|CheckBox)$/.test(n.a.class||'')||
      ['editable','password','checkable','checked','long-clickable','context-clickable'].some(k=>n.a[k]==='true'))return null;
  }
- const reportId=id('encountersGridItem_blockReportContainerV2');
+ const reportId=id('encountersGridItem_blockReportContainerV2'),musicId=id('encountersGridItem_detailsSpotifyContainer');
  const rows=children(list),known=new Set(['encountersGridItem_summaryContainer','encountersGridItem_photoContainer',
   'encountersGridProfile_questionRoot','encountersGridItem_aboutContainer','encountersGridItem_votingContainer'].map(id));
  // Native detail sections can carry a section ID or omit it. Recognize their
@@ -159,6 +159,36 @@ function peopleWheel(nodes,context,h){
    return n===row||n===outer||box.x>=host.x&&right(box)<=right(host)&&contains(b(n.parent),box);
   });
  };
+ // The ten-artist panel can span the entire viewport, hiding every spacer.
+ // Require an otherwise passive section and prove the margin is outside both
+ // its decoration and its content. Only a mouse wheel can use that margin.
+ const musicMargin=row=>{
+  if(rows.length!==1||surface||row.a['resource-id']!==musicId||
+     !same(b(row),viewport)||label(row))return null;
+  const [outer]=children(row),[inset]=children(outer),wrap=b(outer),inner=inset&&b(inset);
+  if(children(outer).length!==1||inset.a.class!==view||label(outer)||label(inset)||!inner||
+     wrap.y>=viewport.y||bottom(wrap)<=bottom(viewport)||inner.y!==wrap.y||inner.height!==wrap.height)return null;
+  const margin=inner.x-wrap.x;
+  if(margin<20||right(wrap)-right(inner)!==margin)return null;
+  const [decoration,content]=children(inset);
+  if(children(inset).length!==2||[decoration,content].some(n=>n.a.class!==view||!same(b(n),inner))||
+     children(decoration).length||!decoration.a['content-desc']||decoration.a.text||label(content))return null;
+  const [icon,heading,...tiles]=children(content);
+  const pair=(image,title)=>image?.a.class===view&&!label(image)&&title?.a.class==='android.widget.TextView'&&
+   title.a.text&&!title.a['content-desc']&&[image,title].every(n=>!children(n).length&&fullyVisible(n))&&
+   right(b(image))<=b(title).x;
+  if(tiles.length!==10||!pair(icon,heading))return null;
+  let previous;
+  for(const tile of tiles){
+   const box=b(tile),parts=children(tile);
+   if(tile.a.class!==view||label(tile)||parts.length!==2||!pair(...parts)||!fullyVisible(tile)||
+      box.y<Math.max(bottom(b(icon)),bottom(b(heading))))return null;
+   if(previous&&(box.height!==previous.height||
+      (box.y===previous.y?box.x<right(previous):box.y<bottom(previous))))return null;
+   previous=box;
+  }
+  return {x:viewport.x+Math.floor(margin/2),y:Math.round(viewport.y+viewport.height/2)};
+ };
  // These native roles are never navigation targets or exposed action controls.
  // Recognize the observed Block/Report row only to exclude its entire surface.
  const reportRow=row=>{
@@ -195,7 +225,7 @@ function peopleWheel(nodes,context,h){
    const top=Math.max(child.y,viewport.y),end=Math.min(bottom(child),bottom(viewport));
    return end>top&&(child.x<box.x||right(child)>right(box)||top<Math.max(box.y,viewport.y)||end>edge);
   }))return null;
-  const detail=(!resource||!known.has(resource)&&resource!==reportId)&&detailBody(row);
+  const detail=(!resource||!known.has(resource)&&resource!==reportId&&resource!==musicId)&&detailBody(row);
   if(!resource&&!detail){
    // Compose can report a clipped spacer host with children extending below
    // the viewport. Require each passive child's visible part inside the row.
@@ -208,7 +238,9 @@ function peopleWheel(nodes,context,h){
   }else if(resource===reportId){if(!reportRow(row))return null;}
   else if(resource&&!known.has(resource)&&!detail){
    if(!opaqueSection(row))return null;
-   externalGapOnly=true;protectedBoxes.push(box);
+   externalGapOnly=true;
+   const point=musicMargin(row);
+   if(point)gaps.push(point);else protectedBoxes.push(box);
   }
   // A detail link is never a navigation target. Its entire row is protected,
   // and this layout requires an independently verified blank gap elsewhere.
