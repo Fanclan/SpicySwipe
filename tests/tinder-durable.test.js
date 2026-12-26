@@ -73,6 +73,60 @@ test('Tinder saves the reserved slot before input and restores count, last card 
  assert.equal(restored.api.snapshot().session.count,1);assert.equal(restored.api.snapshot().session.limit,2);
  await step(restored);assert.equal(restored.clicks(),0);assert.equal(restored.api.snapshot().hasPendingAction,true);
 });
+const locationReminder=`<div role="dialog"><h2>Unable to connect</h2>
+ <p>To use Tinder, you need to enable your location sharing so we can show you who’s around.
+ Visit your browser settings or FAQ page to learn how.</p>
+ <a href="/faq">Visit FAQ</a><button id="later"><span>Remind me again later</span></button></div>`;
+test('a location reminder after reload defers only the reminder and preserves the issued Like until verified',async t=>{
+ const file=directory(t),first=await setup(t,file);
+ await first.api.request('start');await step(first);
+ const issued=first.store.record.checkpoint;
+ assert.equal(issued.pendingAction.stage,'issued');
+ const x=await setup(t,file,{html:html+locationReminder+'<button>Remind me again later</button>'});
+ const d=x.dom.window.document,actions=[];
+ d.addEventListener('click',event=>{
+  event.preventDefault();actions.push(event.target.id);
+  if(event.target.id==='later')d.querySelector('[role=dialog]').remove();
+ });
+ await step(x);assert.deepEqual(actions,['later']);
+ await step(x);assert.equal(x.api.snapshot().session.status,'running');
+ assert.equal(x.api.snapshot().session.runId,issued.session.runId);
+ assert.deepEqual(x.store.record.checkpoint.pendingAction,issued.pendingAction);
+ assert.equal(x.api.snapshot().verifiedCount,0);
+ d.querySelector('article').dataset.userId='fixture-b';
+ await x.api.verifyPending();assert.equal(x.api.snapshot().verifiedCount,0);
+ x.advance(1000);await x.api.verifyPending();
+ assert.equal(x.api.snapshot().verifiedCount,1);assert.equal(x.api.snapshot().session.count,1);
+ assert.equal(x.api.snapshot().hasPendingAction,false);assert.deepEqual(actions,['later']);
+});
+test('the location reminder may put the browser instructions in a separate paragraph',async t=>{
+ const reminder=locationReminder.replace('around.\n Visit','around.</p><p>Visit');
+ assert.notEqual(reminder,locationReminder);
+ const x=await setup(t,directory(t),{html:html+reminder});
+ const d=x.dom.window.document;
+ d.querySelector('#later').onclick=()=>d.querySelector('[role=dialog]').remove();
+ await x.api.request('start');await step(x);
+ assert.equal(d.querySelector('[role=dialog]'),null);assert.equal(x.clicks(),0);
+});
+test('unverified location reminders and permission requests require attention without any input',async t=>{
+ for(const [from,to] of [
+  ['Unable to connect','Verify your account'],['location sharing','notifications'],
+  ['Visit FAQ','Allow location'],['Remind me again later','Enable location'],
+  ['id="later"','disabled'],['id="later"','aria-disabled="true"'],
+  ['id="later"','aria-label="Allow location"'],['id="later"','style="visibility:hidden"'],
+  ['</div>','<button>Remind me again later</button></div>'],['</div>','<input></div>'],
+  ['</div>','<button>Allow</button></div>'],
+  [locationReminder,'<form>'+locationReminder+'</form>'],
+  [locationReminder,'<form id="outside"></form>'+locationReminder.replace('id="later"','form="outside"')],
+  ['id="later"','aria-disabled="true" role="button"'],['id="later"','style="pointer-events:none"']
+ ]){
+  const x=await setup(t,directory(t),{html:html+locationReminder.replace(from,to)});
+  let clicks=0;x.dom.window.document.addEventListener('click',event=>{event.preventDefault();clicks++});
+  await x.api.request('start');await step(x);
+  assert.equal(clicks,0,from);assert.equal(x.api.snapshot().session.status,'error',to);
+  assert.equal(x.api.snapshot().session.count,0);
+ }
+});
 test('a lost reserve acknowledgment cannot click or verify an ambiguous reservation after restart',async t=>{
  const file=directory(t);const x=await setup(t,file,{afterWrite:kind=>{if(kind==='reserve')throw Error('lost acknowledgment')}});
  await x.api.request('start');await step(x);assert.equal(x.clicks(),0);

@@ -215,6 +215,23 @@
       return true;
     })||null;
   }
+  function locationReminder(dialog){
+    // This optional reminder can follow an empty-feed reload. Defer it without
+    // granting location access, navigating to the FAQ or confirming a Like.
+    const text=dialog.textContent.replace(/\s+/g,' ').replace(/’/g,"'").trim();
+    if(!/^Unable to connect\s*To use Tinder, you need to enable your location sharing so we can show you who's around\.\s*Visit your browser settings or (?:our )?FAQ page to learn how\.\s*Visit FAQ\s*Remind me again later$/i.test(text))return null;
+    if(dialog.querySelector('input,textarea,select,form,[contenteditable],[role="textbox"],[role="dialog"],[aria-modal="true"]'))return null;
+    const controls=[...dialog.querySelectorAll('button,[role="button"],a[href]')];
+    const [faq,later]=controls;
+    if(controls.length!==2||!later.matches('button,[role="button"]')||later.form||later.closest('form,a[href]'))return null;
+    const usable=(el,label)=>{
+      const style=getComputedStyle(el);
+      return visible(el)&&!el.closest('[aria-disabled="true" i],:disabled')&&
+        style.visibility==='visible'&&style.display!=='none'&&style.pointerEvents!=='none'&&
+        [el.textContent,el.getAttribute('aria-label')??label].every(s=>s.replace(/\s+/g,' ').trim().toLowerCase()===label);
+    };
+    return usable(faq,'visit faq')&&usable(later,'remind me again later')?later:null;
+  }
   function promptDecline(dialog){
     if(isMatchOverlay(dialog)){
       const mc=settings.messagingConfig;
@@ -223,6 +240,8 @@
       return [...dialog.querySelectorAll('button[title="Back to Tinder" i],button[aria-label="Back to Tinder" i],button[aria-label="Close" i]')]
         .find(el=>visible(el)&&el.getAttribute('aria-disabled')!=='true')||null;
     }
+    const later=locationReminder(dialog);
+    if(later)return later;
     const label=el=>(el.textContent||'').replace(/\s+/g,' ').trim();
     const titles=[...dialog.querySelectorAll('h1,h2,h3,[role="heading"]')].filter(visible).map(label);
     const buttons=[...dialog.querySelectorAll('button,[role="button"]')].filter(el=>visible(el)&&el.getAttribute('aria-disabled')!=='true');
