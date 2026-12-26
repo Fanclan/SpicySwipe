@@ -8,6 +8,12 @@ In Coolify, set the runtime variables `SPICYSWIPE_PASSWORD`, `SPICYSWIPE_STORAGE
 
 On the first deployment, the x86-64 server downloads the Android Emulator and the Android 16 Google Play system image directly from Google, verifies pinned SHA-256 checksums and caches them in the workspace volume. Allow approximately 2.2 GB of downloads and 20 GB of free disk space for the SDK and two growing phone disks. Each phone has 3 GB of guest RAM. Both use private loopback ADB endpoints. The emulator uses KVM when the container's user has read/write access to `/dev/kvm` and otherwise uses software CPU emulation, which increases boot time. Review the [Android SDK license](https://developer.android.com/studio/terms) for the SDK's permitted uses.
 
+### Memory budget
+
+Both Compose files cap the entire service at 12 GiB. The web app, Chromium, both 3 GiB Android guests and their emulator processes share this budget. Setting `memswap_limit` equal to `mem_limit` prevents extra swap use on hosts with swap accounting. Docker can terminate processes if the service exhausts the budget.
+
+After deployment, run `cat /sys/fs/cgroup/memory.max` in the Coolify application terminal on a cgroup v2 host. It should print `12884901888`. Check `memory.current` and `memory.events` in the same directory for usage and out-of-memory kills.
+
 ### Accelerate the Android phones with KVM
 
 1. On the Linux server running Docker for Coolify, run `stat -c '%F %a %g' /dev/kvm`. It should identify a character device and a numeric group with read/write access.

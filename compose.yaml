@@ -4,6 +4,9 @@ services:
     init: true
     stop_grace_period: 60s
     restart: unless-stopped
+    # One budget for the web app, Chromium and both Android phones.
+    mem_limit: 12g
+    memswap_limit: 12g
     shm_size: 512m
     # A host without KVM keeps its standard /dev/null device and app group.
     devices:
