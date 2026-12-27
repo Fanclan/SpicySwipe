@@ -63,6 +63,10 @@ function getMobile(platform=activePlatform){
     &&device.serial===phones[platform].serial&&binding?.serial===device.serial&&binding.avd===phones[platform].avd;
   const capturePicture=async()=>nativeImage.createFromDataURL(await device.screenshot());
   mobileControllers.set(platform,new MobileController({android:device,service,platform,isManagedPhone,
+   recoverAfterReboot:managedAndroid&&platform==='bumble'?valid=>{
+    const state=mobileSession(platform),revision=state.revision;
+    return state.managed.recoverAfterReboot(()=>!quitting&&!state.selectionToken&&state.revision===revision&&valid());
+   }:undefined,
    frameworkRecovery:managedAndroid?options=>{
     if(!isManagedPhone(phones[platform]))return {recovered:false};
     const state=mobileSession(platform);return state.framework.recover({...options,prepare:current=>state.managed.prepare(current)});

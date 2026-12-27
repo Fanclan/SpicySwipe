@@ -138,6 +138,82 @@ async function verificationFixture({platform='hinge',count=1000,status='complete
  return {...x,saved:()=>saved,receipt};
 }
 
+const bumbleHome='com.google.android.apps.nexuslauncher';
+const systemUiWait=require('node:fs').readFileSync(require('node:path').join(__dirname,'fixtures/mobile/managed-system-ui-anr.xml'),'utf8');
+async function rebootFixture({terminal=false,foreground=bumbleHome,xml='<hierarchy rotation="0"></hierarchy>'}={}){
+ const x=await verificationFixture({platform:'bumble',status:terminal?'complete':'running',count:terminal?1000:465,armed:true});
+ const {c,android}=x;
+ c.visible=false;c.isManagedPhone=b=>b?.avd==='Test'&&b.serial===android.serial;
+ c.readScreen=require('../desktop/mobile-screen.cjs').readScreen;
+ android.hierarchy=async()=>({foreground,xml});
+ android.refreshFeed=async()=>x.calls.push('refresh');c.recoverDevice=async()=>x.calls.push('restart');
+ c.recoverAfterReboot=async current=>{x.calls.push(current());return true};
+ const step=()=>c.sessionStep(c.session.config,()=>true,()=>x.calls.push('commit'),async()=>true,c.token());
+ return {...x,step};
+}
+
+test('a running managed Bumble session checks post-boot Home or an exact System UI Wait without advancing',async()=>{
+ for(const pending of [false,true])for(const observation of [{},{foreground:'com.bumble.app',xml:systemUiWait}]){
+  const x=await rebootFixture(observation),{c}=x;
+  if(!pending){c.lastAction=null;c.verificationProgress.count=c.session.count;c.persist()}
+  const saved=x.saved(),action=c.lastAction;
+  const result=await x.step();
+  assert.deepEqual(x.calls,[true]);assert.ok(result.retryAfter>0);
+  assert.equal(c.lastAction,action);assert.deepEqual(x.saved(),saved);
+ }
+});
+test('automatic final Bumble verification can recover a reboot but still needs two new observations',async()=>{
+ const x=await rebootFixture({terminal:true}),{c}=x;
+ const saved=x.saved();
+ const waiting=await c.request('verifyPending',x.receipt());
+ assert.deepEqual(x.calls,[true]);assert.deepEqual(x.saved(),saved);assert.equal(waiting.completionVerified,false);
+ let reads=0;c.readScreen=xml=>xml;
+ x.android.hierarchy=async()=>{reads++;return {foreground:'com.bumble.app',xml:screen({platform:'bumble',name:'Next',identity:'next'})}};
+ const result=await c.request('verifyPending',x.receipt());
+ assert.equal(reads,2);assert.equal(result.completionVerified,true);assert.equal(result.session.count,1000);
+ assert.deepEqual(x.calls,[true]);assert.equal(x.saved().pendingAction,null);
+});
+test('Bumble reboot recovery stays off for other foregrounds, unarmed runs and mismatched ledgers',async()=>{
+ for(const observation of [{foreground:'com.android.settings'},{foreground:'com.bumble.app'},
+  {foreground:'com.bumble.app',xml:systemUiWait.replace("System UI isn't responding","Bumble isn't responding")}]){
+  const x=await rebootFixture(observation);await x.step();assert.deepEqual(x.calls,[]);
+ }
+ for(const change of [
+  c=>{c.session.status='paused'},c=>{c.verificationArmed=false},c=>{c.isManagedPhone=()=>false},
+  c=>{c.draft={}},c=>{c.config.autoOpeners=true},c=>{c.config.autoSend=true},c=>{c.openerArmed=true},
+  c=>{c.config.swipe.allowBackground=false},c=>{c.session.config.allowBackground=false},
+  c=>{c.config.swipe.maxSwipes=900},c=>{c.session.config.likeRatio=.5},c=>{c.session.endsAt=Date.now()-100},
+  c=>{c.lastAction.issued=false},c=>{c.lastAction.kind='pass'},c=>{c.lastAction.runId='old'},
+  c=>{c.lastAction.confirmation={issued:false}},c=>{c.lastAction.count--},c=>{c.reservedCount--},
+  c=>{c.verificationProgress.count--},c=>{c.verificationProgress.runId='old'},c=>{c.checkpointStore=null}
+ ]){
+  const x=await rebootFixture();change(x.c);await x.step();assert.deepEqual(x.calls,[],String(change));
+ }
+ const denied=await rebootFixture();denied.settings({sidebarConsentGiven:false});
+ await denied.step();assert.deepEqual(denied.calls,[]);
+ const terminal=await rebootFixture({terminal:true});terminal.c.verificationArmed=false;
+ await terminal.c.request('verifyPending',terminal.receipt());assert.deepEqual(terminal.calls,[]);
+});
+test('Bumble restart authorization expires when the run, input, config or pending action changes during recovery',async()=>{
+ for(const change of [c=>c.session.epoch++,c=>c.android.cancelInput(),c=>{c.config.scrollMin++},
+  c=>{c.lastAction.identity='replacement'},c=>{c.draft={}},c=>{c.binding.avd='another'}]){
+  const x=await rebootFixture();
+  x.c.recoverAfterReboot=async current=>{x.calls.push(current());change(x.c);x.calls.push(current());return false};
+  await x.step().catch(e=>assert.match(e.message,/canceled/));
+  assert.deepEqual(x.calls,[true,false],String(change));
+ }
+});
+test('a transient Bumble reboot probe failure never escalates to an emulator restart or feed refresh',async()=>{
+ const x=await rebootFixture(),{c}=x;
+ c.lastAction=null;c.verificationProgress.count=c.session.count;c.readFailures=2;c.persist();
+ const saved=x.saved();
+ c.recoverAfterReboot=async current=>{
+  x.calls.push(current());throw Object.assign(Error('Probe timed out'),{code:'ANDROID_COMMAND_TIMEOUT'});
+ };
+ const result=await x.step();
+ assert.deepEqual(x.calls,[true]);assert.ok(result.retryAfter>0);assert.deepEqual(x.saved(),saved);
+});
+
 test('mobile final verification requires two matching reads, keeps the cap and saves its receipt',async()=>{
  const x=await verificationFixture();let reads=0;
  x.android.hierarchy=async()=>{reads++;assert.ok(x.saved().pendingAction);return {xml:screen({name:'Next',identity:'next-profile',screenKey:'next'}),foreground:'co.hinge.app'}};

@@ -5,6 +5,7 @@ const phones = Object.freeze({
   hinge: { serial: 'emulator-5554', avd: 'SpicySwipe_Phone_API_36' },
   bumble: { serial: 'emulator-5556', avd: 'SpicySwipe_Bumble_API_36' }
 });
+const bootIdPattern=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
 // Parse only the observed Android startup dialogs. No app content, generic ANR,
 // extra action, or partial hierarchy is allowed to supply an input coordinate.
@@ -69,10 +70,10 @@ class BootRecoveryStore{
  constructor(directory){this.directory=directory;}
  _scope(binding,kind){
   const platform=Object.keys(phones).find(p=>phones[p].serial===binding?.serial&&phones[p].avd===binding?.avd);
-  if(!platform||typeof binding.bootId!=='string'||! /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(binding.bootId))
+  if(!platform||typeof binding.bootId!=='string'||!bootIdPattern.test(binding.bootId))
    throw Error('A current managed phone boot binding is required for startup recovery.');
-  if(!['system-ui','hinge-app','bumble-app','pixel-launcher','pixel-launcher-open','bluetooth-crash'].includes(kind)||
-     ['hinge-app','bluetooth-crash'].includes(kind)&&platform!=='hinge'||kind==='bumble-app'&&platform!=='bumble')
+  if(!['system-ui','hinge-app','bumble-app','pixel-launcher','pixel-launcher-open','bluetooth-crash','reboot-open'].includes(kind)||
+     ['hinge-app','bluetooth-crash'].includes(kind)&&platform!=='hinge'||['bumble-app','reboot-open'].includes(kind)&&platform!=='bumble')
    throw Error('The startup recovery scope must match the assigned managed app or Android system component.');
   const suffix=kind==='system-ui'?'':['hinge-app','bumble-app'].includes(kind)?'-app':'-'+kind;
   const metadata=kind==='system-ui'?{}:{kind,package:kind==='bluetooth-crash'?'com.google.android.bluetooth':kind==='pixel-launcher'?'com.google.android.apps.nexuslauncher':
@@ -128,6 +129,43 @@ class ManagedPhone {
     this.opened = null;
   }
 
+  // Running Bumble sessions can outlive their emulator. Never run setup or
+  // change the selected phone here. The controller supplies live session ownership.
+  async recoverAfterReboot(isCurrent) {
+    const {serial,avd}=phones.bumble,{device,opened,recoveryStore:store}=this;
+    if(opened?.target!=='app'||!bootIdPattern.test(opened.bootId)||
+       typeof store?.consumed!=='function'||typeof store.reserve!=='function'||typeof isCurrent!=='function')return false;
+    const owned=()=>this.platform==='bumble'&&this.opened===opened&&this.device===device&&
+      device.serial===serial&&this.recoveryStore===store&&isCurrent()===true;
+    if(!owned())return false;
+    const {phase,bootId}=await device.managedBoot(serial,avd);
+    if(!owned()||phase!=='ready'||!bootIdPattern.test(bootId)||bootId===opened.bootId)return false;
+    if(this.readLocationReceipt&&(await this.readLocationReceipt(serial)!==bootId||!owned()))return false;
+    if(!await device.isAppInstalled('bumble')||!owned())return false;
+    const binding={serial,avd,bootId},pkg='com.bumble.app';
+    const state=await device.managedStartupState(binding,pkg,owned);
+    if(!owned()||state.ready||state.attention||Boolean(state.systemUi)===Boolean(state.launcherHome))return false;
+
+    // Each poll can spend only one receipt. System UI may appear before or
+    // after Home, so launching must not disable the independent Wait allowance.
+    const {kind,method,key}=state.systemUi?
+      {kind:'system-ui',method:'waitForManagedSystemUi',key:state.systemUi.key}:
+      {kind:'reboot-open',method:'reopenAfterManagedLauncher',key:state.launcherHome.key};
+    if(store.consumed(binding,kind)||store.consumed(binding,'pixel-launcher-open'))return false;
+    let reserved=false;
+    try{
+      await device[method](binding,pkg,key,owned,()=>{
+        if(!owned()||reserved)return false;
+        reserved=store.reserve(binding,kind)===true;
+        return reserved;
+      });
+    }catch(error){
+      if(!reserved||!['ANDROID_COMMAND_FAILED','ANDROID_COMMAND_TIMEOUT'].includes(error.code))throw error;
+    }
+    // Even a lost acknowledgement requires a fresh read, never another input.
+    return reserved;
+  }
+
   async prepare(isCurrent) {
     const { serial, avd } = phones[this.platform];
     const check = () => {
@@ -168,9 +206,10 @@ class ManagedPhone {
     // the ordinary, process-local initial-open path after host reconstruction.
     let launcherWaitSpent=installed&&consumed('pixel-launcher');
     const launcherOpenSpent=installed&&consumed('pixel-launcher-open');
+    const rebootOpenSpent=installed&&this.platform==='bumble'&&consumed('reboot-open');
     if(launcherOpenSpent&&!launcherWaitSpent)throw Error('The managed phone startup recovery receipt is incomplete.');
     // Polling during Play sign-in must leave the current activity untouched.
-    if (!launcherWaitSpent&&(this.opened?.bootId !== boot.bootId || this.opened?.target !== target)) {
+    if (!launcherWaitSpent&&!rebootOpenSpent&&(this.opened?.bootId !== boot.bootId || this.opened?.target !== target)) {
       if (installed) await this.device.openApp(this.platform);
       else await this.device.openStore(this.platform);
       check();
@@ -200,7 +239,7 @@ class ManagedPhone {
       state=await this.device.managedStartupState(binding,expectedPackage,owned);check();
     }
     launcherWaitSpent=installed&&consumed('pixel-launcher');
-    if(!state.ready&&state.launcherHome&&launcherWaitSpent&&!launcherOpenSpent){
+    if(!state.ready&&state.launcherHome&&launcherWaitSpent&&!launcherOpenSpent&&!rebootOpenSpent){
       let reserved=false;
       try{
         await this.device.reopenAfterManagedLauncher(binding,expectedPackage,state.launcherHome.key,owned,()=>{
@@ -218,6 +257,7 @@ class ManagedPhone {
       detail:remaining?(remaining.kind===attemptedKind?
         remaining.name+' still needs attention. Its startup '+(remaining.action||'Wait')+' will not be repeated on this boot.':'Waiting for '+remaining.name+' startup recovery.'):
         'Waiting for the app to become visible. Check the phone if another dialog needs attention.'};
+    if(rebootOpenSpent)this.opened={bootId:boot.bootId,target};
     return { ready: true, phase: target, serial, needsInstall: !installed,
       detail: installed ? 'Your app is open.' : 'Sign in to Google Play on this phone and install the app.' };
   }

@@ -74,9 +74,9 @@ const anonymousBumbleFooter=s=>s?.kind==='profile'&&s.actionStrategy==='footer'&
  /^[a-f0-9]{64}$/.test(s.bumbleWheelKey||'')&&Number.isInteger(s.bumbleWheelPoint?.x)&&Number.isInteger(s.bumbleWheelPoint?.y)&&
  !s.controls?.composer&&!s.controls?.sendLike&&!s.controls?.sendMessage&&!s.composerText?.trim();
 class MobileController{
- constructor({android,service,platform,changed=()=>{},random=Math.random,wait=delay,readScreen,photoHashes,readEvidence,checkpointStore,recoverDevice,frameworkRecovery,isManagedPhone=()=>false}){
+ constructor({android,service,platform,changed=()=>{},random=Math.random,wait=delay,readScreen,photoHashes,readEvidence,checkpointStore,recoverDevice,recoverAfterReboot,frameworkRecovery,isManagedPhone=()=>false}){
   if(!['hinge','bumble'].includes(platform))throw Error('Unknown mobile platform.');
-  Object.assign(this,{android,service,platform,changed,random,wait,photoHashes,readEvidence,checkpointStore,recoverDevice,frameworkRecovery,isManagedPhone});this.readFailures=0;this.nextFeedRefreshAt=0;this.nextFeedRetryAt=0;this.nextHomeLaunchAt=0;this.loadingFeedRelaunched=false;this.binding=null;this.reservedCount=0;this.recoveryAttempts=0;this.readScreen=readScreen||require('./mobile-screen.cjs').readScreen;
+  Object.assign(this,{android,service,platform,changed,random,wait,photoHashes,readEvidence,checkpointStore,recoverDevice,recoverAfterReboot,frameworkRecovery,isManagedPhone});this.readFailures=0;this.nextFeedRefreshAt=0;this.nextFeedRetryAt=0;this.nextHomeLaunchAt=0;this.loadingFeedRelaunched=false;this.binding=null;this.reservedCount=0;this.recoveryAttempts=0;this.readScreen=readScreen||require('./mobile-screen.cjs').readScreen;
   this.config=Config.normalize();this.screen=null;this.draft=null;this.selectedPhoto=null;this.selectedPrompt=null;this.queue=Promise.resolve();this.epoch=0;this.busy=false;this.loaded=false;this.loading=null;this.reviewContext=null;this.visible=true;this.lastAction=null;this.openerAttempts=new Set();this.openerArmed=false;this.watchPending=false;this.abort=new AbortController();
   this.resumeRevision=0;this.coldControl=null;this.verificationArmed=false;this.verificationTimer=null;this.verificationQueued=false;this.completionVerification=null;this.verificationProgress=null;
   this.verificationInstance=randomUUID();this.shuttingDown=false;this.freshVerificationStart=null;this.lastRecovery=null;
@@ -814,6 +814,39 @@ class MobileController{
   }else await this.retryFeed(s,t,owned,owned);
   this.assert(t,owned);return true;
  }
+ async recoverBumbleReboot(s,t,valid,terminal=false){
+  if(this.platform!=='bumble'||!this.recoverAfterReboot||s.kind!=='blocked'||
+     (this.observedForeground!=='com.google.android.apps.nexuslauncher'&&!this.observedSystemUiWait))return false;
+  const run=this.session,{epoch,count,runId}=run,pending=this.lastAction;
+  // Opening the app or choosing Android's Wait cannot prove a profile change.
+  // Only the worker or its armed final verification can borrow this navigation.
+  if(!runId||!Number.isSafeInteger(count)||count<0||this.completionVerification||
+     this.verificationProgress?.runId!==runId||this.verificationProgress.count!==count-(pending?1:0)||
+     this.config.mode!=='like'||this.config.autoOpeners||this.config.autoSend||!run.config.allowBackground||
+     run.config.likeRatio!==1||!isDeepStrictEqual(this.config.swipe,run.config)||
+     (pending&&(count<1||pending.kind!=='like'||pending.issued!==true||pending.runId!==runId||pending.count!==count||
+       pending.sessionEndsAt!==run.endsAt||(pending.confirmation&&pending.confirmation.issued!==true))))return false;
+  const expected=structuredClone(this.checkpoint());
+  const owned=()=>valid()&&this.loaded&&this.checkpointStore&&!this.storageError&&!this.shuttingDown&&
+   this.screen===s&&this.verificationArmed&&!this.draft&&!this.openerArmed&&this.lastAction===pending&&
+   this.binding?.serial===t.serial&&this.binding.avd&&this.isManagedPhone(this.binding)&&
+   run.epoch===epoch&&run.count===count&&this.reservedCount===count&&
+   (terminal?this.canVerifyAutomatically()&&run.completionReason==='limit'&&count===run.config.maxSwipes:
+    run.status==='running'&&!run.timeExpired()&&!run.reachedProfileLimit())&&isDeepStrictEqual(this.checkpoint(),expected);
+  if(!owned())return false;
+  await this.consent(t);this.assert(t,owned);
+  try{
+   await this.verifyBinding(t);this.assert(t,owned);
+   const handled=await this.recoverAfterReboot(()=>{try{this.assert(t,owned);return true}catch{return false}});
+   this.assert(t,owned);return handled===true;
+  }catch(error){
+   if(!transientRead.has(error.code))throw error;
+   this.assert(t,owned);this.recordReadFailure(error);
+   // A failed startup probe only needs a fresh observation. Never escalate it
+   // through the worker's generic emulator restart or feed refresh fallback.
+   return true;
+  }
+ }
  async sessionStep(c,valid,commit,sleep,t){
   // A manual Skip may have consumed the final slot while this worker was queued.
   if(!valid())return;
@@ -821,6 +854,8 @@ class MobileController{
    const continuing=await this.recoverManagedFramework(t,valid,null,{continuation:true});
    if(continuing)return {retryAfter:5000,phase:continuing.recovering?'recovering device':continuing.recovered?'revalidating device':'waiting for device attention'};
    let observed=await this.read(t);this.assert(t,valid);
+   if(observed.kind==='blocked'&&this.recoverAfterReboot&&await this.recoverBumbleReboot(observed,t,valid))
+    return {retryAfter:2000,phase:this.lastAction?'verifying previous action':'checking next profile'};
    if(this.platform==='bumble'&&observed.kind==='blocked'&&observed.bumblePhotoViewerKey&&!this.lastAction){
     const recovery=await this.recoverBumbleViewer(observed,t,valid);if(recovery)return recovery;
    }
@@ -1068,6 +1103,9 @@ class MobileController{
   if(this.platform==='bumble'&&this.bumbleViewerBack&&raw.foreground==='com.bumble.app'&&
      (s.kind==='empty'||(s.kind==='profile'&&s.identity)))this.bumbleViewerBack=null;
   if(this.loadingFeedRelaunched&&!this.lastAction&&['profile','empty','feedError','like','likeOffer','conversation'].includes(s.kind))this.loadingFeedRelaunched=false;
+  // Android can report Bumble as resumed underneath a native System UI dialog.
+  this.observedSystemUiWait=Boolean(this.recoverAfterReboot&&s.kind==='blocked'&&raw.foreground==='com.bumble.app'&&
+   require('./managed-phone.cjs').knownSystemUiWait(raw.xml));
   this.observedForeground=raw.foreground;this.screen=s;this.reason='';this.notify();return s;
  }
  supported(s,kinds){if(!kinds.includes(s.kind))throw transientError(s.reason||'This screen is not recognized for this action.','MOBILE_SCREEN_UNAVAILABLE');if(!s.identity)throw transientError('Profile identity is incomplete. Read more profile details before acting.');}
@@ -1280,6 +1318,7 @@ class MobileController{
   // Observe the stalled original card again. No swipe, Like, or message is retried.
   const changeKey=observed=>observed.kind==='empty'?'empty':observed.kind==='profile'&&observed.identity&&observed.identity!==original.identity&&(observed.name!==original.name||(this.platform==='bumble'&&distinctBumbleProfile(original,observed)))?JSON.stringify([observed.identity,observed.name,observed.profileDiscriminator]):null;
   let current=await observe();
+  if(verification&&current.kind==='blocked'&&this.recoverAfterReboot&&await this.recoverBumbleReboot(current,t,valid,true))return false;
   if(verification&&await this.recoverTerminalHinge(current,t,valid))return false;
   const unidentified=card=>card.kind==='profile'&&card.name&&card.name!==original.name&&!card.identity&&
    (card.photos||[]).every(p=>p.key&&p.bounds&&!p.like&&!p.text)&&!card.prompts?.length&&Boolean(card.reviewScrollSurface||this.identityWheelRoute(card)||this.pendingVideoWheelRoute(card))&&!card.controls?.composer&&!card.controls?.sendLike&&!card.composerText?.trim();

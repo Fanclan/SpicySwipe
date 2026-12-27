@@ -36,6 +36,35 @@ test('Bumble Premium+ expiring-chat reminder exposes only Close and no account c
  }
 });
 
+test('the three-credit Premium+ notice permits only Close, never using a SuperSwipe',()=>{
+ const credit='You have 10 new SuperSwipes to use';
+ const credits=premiumThree
+  .replace('You have 2 new Compliments to use',credit)
+  .replace('You have 2 new Spotlights to use','You have 2 new Compliments to use')
+  .replace('You have 1 chat expiring soon. Go take a look!','You have 2 new Spotlights to use')
+  .replace('[136,798][656,888]','[136,798][625,843]').replace('[64,936][112,984]','[64,894][112,942]')
+  .replace('[40,912][136,1008]','[40,870][136,966]').replace('[136,936][625,981]','[136,894][656,984]');
+ for(const xml of [credits,scale(credits)]){
+  const screen=read(xml);
+  assert.equal(screen.kind,'promoOffer');
+  assert.deepEqual(Object.keys(screen.controls).filter(key=>screen.controls[key]),['dismiss']);
+  assert.equal(screen.controls.dismiss.label,'Close');
+  assert.equal(screen.identity,null);
+ }
+ const row=credits.match(/<node[^>]*text="You have 10 new SuperSwipes to use"[^>]*\/>/)[0];
+ for(const xml of [
+  credits.replace(credit,'Use a SuperSwipe'),credits.replace(credit,'You have 11 new SuperSwipes to use'),
+  credits.replace('Get connecting','Send a SuperSwipe'),credits.replace('Close','Buy now'),
+  credits.replace('You have 2 new Spotlights to use',credit),
+  credits.replace(row,row.replace('clickable="false"','clickable="true"')),
+  credits.replace(row,row.replace('focusable="false"','focusable="true"')),
+  credits.replace(row,row.replace('android.widget.TextView','android.widget.Button')),
+  credits.replace('[136,1032][656,1056]','[136,1032][656,1090]'),
+ ]){
+  const screen=read(xml);assert.equal(screen.kind,'blocked');assert.ok(Object.values(screen.controls).every(v=>!v));
+ }
+});
+
 test('Bumble Premium+ composes only distinct ordered known benefit types in its native rows',()=>{
  const leaf=premiumThree.match(/<node[^>]*text="You have 2 new Compliments to use"[^>]*\/>/)[0];
  const icon=premiumThree.match(/<node[^>]*bounds="\[64,1032\]\[112,1056\]"[^>]*>\s*<node[^>]*\/>\s*<\/node>/)[0];

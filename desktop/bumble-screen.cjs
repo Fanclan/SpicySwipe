@@ -423,11 +423,15 @@ function composeReminderDismiss(nodes,visible,kind,{bounds,fullyVisible,label,co
      !decoration(badge,'White sparkles on titanium background',true)||!text(heading,'You’re shining with Premium+'))return null;
   known.add(photo);labels.add(photo);benefits=[];singleBenefit=rows.length===5;
   for(let i=3;i<rows.length;i+=2)benefits.push([rows[i],rows[i+1]]);
+  // The credits-only notice has a passive SuperSwipes balance in its last
+  // row. It is not a general offer, action label or standalone reminder.
+  const creditsOnly=benefits.length===3&&benefits[0][1].a.text==='You have 2 new Spotlights to use'&&
+   benefits[1][1].a.text==='You have 2 new Compliments to use'&&benefits[2][1].a.text==='You have 10 new SuperSwipes to use';
   let previous=-1;
-  if(!benefits.every(([icon,copy])=>{
+  if(!benefits.every(([icon,copy],index)=>{
    // The short native notice fits without scrolling. Its sole passive count
    // can use the same bounded chat wording as the larger reminder, or likes.
-   const order=premiumChatReminder.test(copy.a.text)?0:
+   const order=creditsOnly?index:premiumChatReminder.test(copy.a.text)?0:
     singleBenefit?(/^(?:1 person has|(?:[2-9]|[1-9]\d{1,5}) people have) liked you$/.test(copy.a.text)?0:undefined):premiumBenefitOrder.get(copy.a.text);
    if(order===undefined||order<=previous||!decoration(icon,'',true)||!text(copy,copy.a.text))return false;
    previous=order;return true;
