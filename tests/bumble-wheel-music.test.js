@@ -50,6 +50,32 @@ test('a full, doubly clipped music panel exposes only the blank left gutter for 
   assert.match(s.bumbleWheelKey,/^[a-f0-9]{64}$/);
  }
 });
+// At the next scroll offset only the first two pixels of the trailing spacer
+// remain visible. The title extends two pixels above the list.
+const shifted=panel.replace(viewport,'[16,184][704,1105]')
+ .replace(/\[(\d+),(\d+)\]/g,(_,x,y)=>'['+x+','+(Number(y)-8)+']');
+const spacer=node(compose,'[16,1097][704,1099]',{body:node(view,'[16,1097][704,1129]',{
+ body:node(view,'[40,1097][680,1129]')})});
+test('a ten-artist panel with a sliver of passive spacer still has a blank wheel gutter',()=>{
+ const result=read(build(shifted+spacer));
+ assert.deepEqual(result.bumbleWheelPoint,{x:28,y:638});
+ assert.equal(result.bumbleWheelKey,read(frame).bumbleWheelKey);
+ assert.equal(result.identity,null);assert.equal(result.name,'');
+ assert.ok(Object.values(result.controls).every(v=>!v));
+});
+test('a clipped music panel needs its complete passive spacer and cannot hide an action',()=>{
+ for(const [i,bad] of [
+  shifted,shifted+spacer+spacer,spacer+shifted,
+  shifted+spacer.replace('1097','1098'),shifted+spacer.replace('1099','1098'),
+  shifted+spacer.replace('40,1097','28,1097'),shifted+spacer.replace('680,1129','680,1130'),
+  shifted+spacer.replace('clickable="false"','clickable="true"'),
+  shifted+spacer.replace('focusable="false"','focusable="true"'),
+  shifted+spacer.replace('text=""','text="Send"'),shifted+spacer.replace(view,'android.widget.Button'),
+  shifted.replace('120,174','120,150')+spacer,shifted.replace('120,174','120,126')+spacer,
+  shifted.replace('Example heading','')+spacer,shifted.replace('72,235','28,235')+spacer,
+  shifted.replace('704,1097','704,1096')+spacer,
+ ].entries())noWheel(build(bad),'invalid clipped music layout '+i);
+});
 test('music navigation requires the owned People list and passive noninteractive children',()=>{
  const xml=build(panel),cell=tiles[0];
  for(const flag of ['clickable','focusable','focused','selected','long-clickable','scrollable','password','checked','checkable']){

@@ -163,19 +163,33 @@ function peopleWheel(nodes,context,h){
  // Require an otherwise passive section and prove the margin is outside both
  // its decoration and its content. Only a mouse wheel can use that margin.
  const musicMargin=row=>{
-  if(rows.length!==1||surface||row.a['resource-id']!==musicId||
-     !same(b(row),viewport)||label(row))return null;
+  if(rows[0]!==row||surface||row.a['resource-id']!==musicId||label(row))return null;
   const [outer]=children(row),[inset]=children(outer),wrap=b(outer),inner=inset&&b(inset);
   if(children(outer).length!==1||inset.a.class!==view||label(outer)||label(inset)||!inner||
-     wrap.y>=viewport.y||bottom(wrap)<=bottom(viewport)||inner.y!==wrap.y||inner.height!==wrap.height)return null;
+     wrap.y>=viewport.y||inner.y!==wrap.y||inner.height!==wrap.height)return null;
   const margin=inner.x-wrap.x;
   if(margin<20||right(wrap)-right(inner)!==margin)return null;
+  // A narrow trailing spacer can be clipped at the bottom of the list.
+  // Verify both passive layers and their alignment. Never scroll on the strip.
+  const trailing=rows.length===2;
+  if(trailing){
+   const gap=rows[1],parts=branch(gap),[host,layer,leaf]=parts;
+   const strip=b(gap),full=layer&&b(layer),inside=leaf&&b(leaf);
+   if(parts.length!==3||leaf.parent!==layer||!strip||!full||!inside||
+      strip.height>=16||strip.y!==bottom(wrap)||bottom(strip)!==bottom(viewport)||
+      full.x!==wrap.x||full.width!==wrap.width||full.y!==strip.y||full.height<=strip.height||
+      inside.x!==inner.x||inside.width!==inner.width||inside.y!==full.y||inside.height!==full.height||
+      parts.some(n=>n!==host&&n.a.class!==view||n.a['resource-id']||label(n)||n.a.hint||!n.enabled||
+       ['clickable','focusable','focused','selected','scrollable'].some(k=>n.a[k]!=='false')))return null;
+  }else if(rows.length!==1||!same(b(row),viewport)||bottom(wrap)<=bottom(viewport))return null;
   const [decoration,content]=children(inset);
   if(children(inset).length!==2||[decoration,content].some(n=>n.a.class!==view||!same(b(n),inner))||
      children(decoration).length||!decoration.a['content-desc']||decoration.a.text||label(content))return null;
   const [icon,heading,...tiles]=children(content);
+  const visible=n=>fullyVisible(n)||(trailing&&n===heading&&b(n)&&contains(inner,b(n))&&
+   b(n).y<viewport.y&&b(n).y+b(n).height/2>=viewport.y);
   const pair=(image,title)=>image?.a.class===view&&!label(image)&&title?.a.class==='android.widget.TextView'&&
-   title.a.text&&!title.a['content-desc']&&[image,title].every(n=>!children(n).length&&fullyVisible(n))&&
+   title.a.text&&!title.a['content-desc']&&[image,title].every(n=>!children(n).length&&visible(n))&&
    right(b(image))<=b(title).x;
   if(tiles.length!==10||!pair(icon,heading))return null;
   let previous;
